@@ -126,6 +126,12 @@ so it differs slightly from `scripts/eval_lydus_rhythm.py` in the table above.
 - **ECGFounder**: Li J et al., NEJM AI 2025.
 - No teacher weights or features are included in this package.
 
+## Evaluation datasets
+- **Hannun 2019 test set:** Hannun AY et al., *Nat Med* 2019;25:65–69, doi:10.1038/s41591-018-0268-3.
+  This is the cardiologist-committee-annotated Zio test set (328 records). It was released
+  publicly by the authors; only the training data is restricted. We report aggregate metrics
+  only, and no Hannun signals or labels are redistributed here.
+
 ## Artifacts
 | file | size | notes |
 |------|------|-------|
