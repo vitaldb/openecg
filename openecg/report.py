@@ -38,7 +38,7 @@ import numpy as np
 from openecg.afib import afib_score
 from openecg.layered import (
     BEAT_NAMES, BEAT_NONE, BEAT_VPC, DEFAULT_WINDOW_S, RHYTHM_AFIB,
-    RHYTHM_NAMES, RHYTHM_PACED, encode, encode_stream,
+    RHYTHM_AVB, RHYTHM_NAMES, RHYTHM_PACED, RHYTHM_SINUS, encode, encode_stream,
 )
 from openecg.pacer import detect_pacings
 from openecg.qrs import detect_qrs
@@ -50,6 +50,8 @@ _QRS_FRAME = (SUPER_QRS, SUPER_PACED_QRS)
 # Tachy/brady cut-offs and the RR coefficient-of-variation above which the
 # rhythm reads as irregular (clinically ~ atrial fibrillation territory).
 _BRADY_BPM = 60.0
+# PR > 200 ms is the clinical definition of a prolonged PR (1st-degree AV block).
+_PROLONGED_PR_MS = 200.0
 _TACHY_BPM = 100.0
 _IRREGULAR_CV = 0.12
 
@@ -199,7 +201,8 @@ def _pacing_check(sig, fs, peaks, n_beats) -> dict:
 
 def report(signal, fs: int = 500, *, model=None, lead_id: int = 0,
            stream: Optional[bool] = None, max_beat_events: int = 64,
-           window_s: float = DEFAULT_WINDOW_S) -> EcgReport:
+           window_s: float = DEFAULT_WINDOW_S,
+           avb_pr_ms: Optional[float] = None) -> EcgReport:
     """Read one ECG strip into a structured :class:`EcgReport`.
 
     Parameters
@@ -218,6 +221,15 @@ def report(signal, fs: int = 500, *, model=None, lead_id: int = 0,
         (stream when ``len(signal) > window_s * fs``).
     max_beat_events : cap on the number of per-beat events embedded in the
         reading (HR / counts always reflect *all* beats).
+    avb_pr_ms : opt-in 1st-degree AV-block rule. When set (e.g. ``210``) and
+        the codec rhythm head says ``sinus`` but the frame-head PR interval
+        exceeds this many ms, the rhythm label becomes ``avb`` (with
+        ``rhythm["source"] = "pr_rule"`` and flag ``avb_by_pr``). Default
+        ``None`` leaves the rhythm head's label untouched. Whether it helps
+        depends on how the target cohort codes 1st-degree AVB: with codec_v7
+        it raises CODE-test macro-F1 0.786 -> 0.883, but lowers PTB-XL fold10
+        0.801 -> 0.783 and leaves lydus unchanged (codec_v7 model card).
+        A measured PR > 200 ms always adds the flag ``prolonged_pr``.
 
     Returns
     -------
@@ -329,6 +341,13 @@ def report(signal, fs: int = 500, *, model=None, lead_id: int = 0,
             # the rule found spikes the unreliable codec rhythm head did not call paced
             if rhythm["label"] != "unknown" and not codec_paced:
                 flags.append("pacing_spikes_codec_missed")
+    pr_ms = intervals_ms.get("pr")
+    if pr_ms is not None and pr_ms > _PROLONGED_PR_MS:
+        flags.append("prolonged_pr")
+    if (avb_pr_ms is not None and pr_ms is not None and pr_ms > avb_pr_ms
+            and rhythm["label"] == RHYTHM_NAMES[RHYTHM_SINUS]):
+        rhythm = dict(rhythm, label=RHYTHM_NAMES[RHYTHM_AVB], source="pr_rule")
+        flags.append("avb_by_pr")
     if n_beats < 3:
         flags.append("too_few_beats")
     if bpm and bpm < _BRADY_BPM:

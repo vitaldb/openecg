@@ -101,7 +101,23 @@ so it differs slightly from `scripts/eval_lydus_rhythm.py` in the table above.
     0.78 → 0.87.
   - Per-class bias re-calibration on the (rare-class-enriched) training pool was tried and
     rejected: it cost lydus test macro-F1 0.796 → 0.766.
-  - If 1°AVB sensitivity matters, threshold the avb probability rather than using argmax.
+  - The CODE-test 1°AVB labels are correct but borderline. Their frame-head PR has a median
+    of 206 ms (IQR about 190–230), against 145 ms for the sinus labels. v7 calls most of the
+    200–230 ms cases sinus.
+  - **Opt-in PR rule.** `openecg.report(sig, avb_pr_ms=210)` relabels a `sinus` call as `avb`
+    when the frame-head PR exceeds 210 ms. The 210 ms threshold was chosen on the training
+    pool, where 1–2.5% of sinus windows exceed it. Effect on rhythm macro-F1 with codec_v7:
+
+    | cohort | v7 | + PR > 210 ms |
+    |---|---|---|
+    | CODE-test | 0.786 | **0.883** (avb 6/21 → 15/21; sinus → avb 1 → 1) |
+    | PTB-XL fold10 | **0.801** | 0.783 (sinus → avb 21 → 39) |
+    | PTB-XL id9 | 0.720 | 0.719 |
+    | lydus test | 0.817 | 0.818 |
+
+    The gain depends on how a cohort codes 1°AVB. PTB-XL has many sinus-labelled records
+    with PR > 200 ms, so the rule is off by default. `report()` always flags a measured
+    PR > 200 ms as `prolonged_pr`.
 - **lydus avb/bbb precision fell** (avb 0.74 → 0.66, bbb 0.64 → 0.57) while recall rose,
   so F1 is unchanged.
 - **bbb is still the weakest class on hospital data.** v6's card called lead-II bbb a hard

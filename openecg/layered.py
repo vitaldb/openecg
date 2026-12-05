@@ -427,6 +427,15 @@ class LayeredPredictor:
         # idempotent, so callers that already normalized are unaffected.
         from openecg.dsp import rank_normalize as _rank_normalize
         sig = np.asarray(_rank_normalize(sig), dtype=np.float32)
+        # The sample-resolution heads tokenize in fixed patches and drop a
+        # ragged tail (3668 samples -> 3660 outputs), which made encode() fall
+        # into the 50 Hz upsampling path and emit garbage for any length that
+        # is not a patch multiple (e.g. 7.3-s CODE strips). Zero-pad to a
+        # patch multiple (the ONNX path zero-pads too) and trim back below.
+        n_in = sig.size
+        ps = int(getattr(self.model, "patch_size", 10) or 1)
+        if n_in % ps:
+            sig = np.concatenate([sig, np.zeros(ps - n_in % ps, np.float32)])
         x = torch.from_numpy(sig).unsqueeze(0).to(self.device)
         lid = torch.tensor([self.lead_id], dtype=torch.long, device=self.device)
         with torch.no_grad():
@@ -440,6 +449,8 @@ class LayeredPredictor:
         f = cls[0].argmax(-1).cpu().numpy().astype(np.uint8)
         b = beat[0].argmax(-1).cpu().numpy().astype(np.uint8)
         r = rhythm[0].argmax(-1).cpu().numpy().astype(np.uint8)
+        if f.size == sig.size:                  # sample-res heads: drop the pad
+            f, b, r = f[:n_in], b[:n_in], r[:n_in]
         self._cache_key, self._cache = id(signal), (f, b, r)
         return self._cache
 
