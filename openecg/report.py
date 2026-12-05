@@ -221,14 +221,15 @@ def report(signal, fs: int = 500, *, model=None, lead_id: int = 0,
         (stream when ``len(signal) > window_s * fs``).
     max_beat_events : cap on the number of per-beat events embedded in the
         reading (HR / counts always reflect *all* beats).
-    avb_pr_ms : opt-in 1st-degree AV-block rule. When set (e.g. ``210``) and
-        the codec rhythm head says ``sinus`` but the frame-head PR interval
-        exceeds this many ms, the rhythm label becomes ``avb`` (with
-        ``rhythm["source"] = "pr_rule"`` and flag ``avb_by_pr``). Default
-        ``None`` leaves the rhythm head's label untouched. Whether it helps
-        depends on how the target cohort codes 1st-degree AVB: with codec_v7
-        it raises CODE-test macro-F1 0.786 -> 0.883, but lowers PTB-XL fold10
-        0.801 -> 0.783 and leaves lydus unchanged (codec_v7 model card).
+    avb_pr_ms : opt-in 1st-degree AV-block rule. When set and the codec
+        rhythm head says ``sinus`` but the frame-head PR interval exceeds this
+        many ms, the rhythm label becomes ``avb`` (with
+        ``rhythm["source"] = "pr_rule"`` and flag ``avb_by_pr``). Use ``200``,
+        the guideline definition (PR > 200 ms). Default ``None`` leaves the
+        rhythm head's label untouched. Whether it helps depends on how the
+        target cohort codes 1st-degree AVB: at 200 ms with codec_v7 it raises
+        CODE-test macro-F1 0.786 -> 0.881, but lowers PTB-XL fold10
+        0.801 -> 0.745 and lydus 0.817 -> 0.806 (codec_v7 model card).
         A measured PR > 200 ms always adds the flag ``prolonged_pr``.
 
     Returns

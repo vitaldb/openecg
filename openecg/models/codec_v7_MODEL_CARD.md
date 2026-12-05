@@ -104,19 +104,23 @@ so it differs slightly from `scripts/eval_lydus_rhythm.py` in the table above.
   - The CODE-test 1°AVB labels are correct but borderline. Their frame-head PR has a median
     of 206 ms (IQR about 190–230), against 145 ms for the sinus labels. v7 calls most of the
     200–230 ms cases sinus.
-  - **Opt-in PR rule.** `openecg.report(sig, avb_pr_ms=210)` relabels a `sinus` call as `avb`
-    when the frame-head PR exceeds 210 ms. The 210 ms threshold was chosen on the training
-    pool, where 1–2.5% of sinus windows exceed it. Effect on rhythm macro-F1 with codec_v7:
+  - **Opt-in PR rule.** `openecg.report(sig, avb_pr_ms=200)` relabels a `sinus` call as
+    `avb` when the frame-head PR exceeds 200 ms. That threshold is the guideline definition
+    of 1°AVB (PR > 200 ms; AHA/ACCF/HRS 2009). PR is measured on the single input lead, not
+    as the 12-lead global interval the standard assumes. Effect on rhythm macro-F1 with
+    codec_v7:
 
-    | cohort | v7 | + PR > 210 ms |
-    |---|---|---|
-    | CODE-test | 0.786 | **0.883** (avb 6/21 → 15/21; sinus → avb 1 → 1) |
-    | PTB-XL fold10 | **0.801** | 0.783 (sinus → avb 21 → 39) |
-    | PTB-XL id9 | 0.720 | 0.719 |
-    | lydus test | 0.817 | 0.818 |
+    | cohort | v7 | + PR > 200 ms | + PR > 210 ms |
+    |---|---|---|---|
+    | CODE-test | 0.786 | **0.881** (avb 6 → 18/21; sinus → avb 1 → 4) | 0.883 (avb 15/21; sinus → avb 1) |
+    | PTB-XL fold10 | **0.801** | 0.745 (sinus → avb 21 → 85) | 0.783 (sinus → avb 39) |
+    | PTB-XL id9 | **0.720** | 0.697 | 0.719 |
+    | lydus test | **0.817** | 0.806 | 0.818 |
 
-    The gain depends on how a cohort codes 1°AVB. PTB-XL has many sinus-labelled records
-    with PR > 200 ms, so the rule is off by default. `report()` always flags a measured
+    The gain depends on how a cohort codes 1°AVB. CODE-test's cardiologist labels follow the
+    PR > 200 ms definition. PTB-XL and lydus leave many records with PR > 200 ms labelled
+    sinus, so the rule is off by default. On the training pool, 2–5% of sinus windows have a
+    measured PR > 200 ms, and 1–2.5% exceed 210 ms. `report()` always flags a measured
     PR > 200 ms as `prolonged_pr`.
 - **lydus avb/bbb precision fell** (avb 0.74 → 0.66, bbb 0.64 → 0.57) while recall rose,
   so F1 is unchanged.

@@ -18,8 +18,8 @@ def test_avb_pr_rule_is_opt_in():
     rep = report(sig, fs=FS, model="onnx")
     assert rep.rhythm["label"] == "sinus"
     assert "avb_by_pr" not in rep.flags and "prolonged_pr" not in rep.flags
-    rep = report(sig, fs=FS, model="onnx", avb_pr_ms=210)
-    assert rep.rhythm["label"] == "sinus"            # 130 ms < 210 ms
+    rep = report(sig, fs=FS, model="onnx", avb_pr_ms=200)
+    assert rep.rhythm["label"] == "sinus"            # 130 ms < 200 ms
     rep = report(sig, fs=FS, model="onnx", avb_pr_ms=100)
     assert rep.rhythm["label"] == "avb" and rep.rhythm["source"] == "pr_rule"
     assert "avb_by_pr" in rep.flags
