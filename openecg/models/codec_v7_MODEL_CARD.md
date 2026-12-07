@@ -5,7 +5,7 @@ codec_v7 is a small single-lead ECG **layered codec**. It takes a 500 Hz signal 
 identical to codec_v6 (1,159,572 params).
 
 ```
-openecg.load_codec("openecg/models/codec_v7.pt")  ->  frame[T], beat[T], rhythm[T]
+openecg.load_codec()  ->  frame[T], beat[T], rhythm[T]
 ```
 
 | layer | classes (canonical index order) |
@@ -23,7 +23,8 @@ openecg.load_codec("openecg/models/codec_v7.pt")  ->  frame[T], beat[T], rhythm[
 > - **Frame, beat and hospital rhythm hold.** Frame boundary-F1 is 0.855 → 0.854.
 >   Beat VPC F1 is 0.929 → 0.948. lydus hospital rhythm macro-F1 is 0.797 → 0.796.
 > - **AF on ambulatory patch ECG holds.** Hannun AUROC is 0.917 → 0.925.
-> - **Not the default yet.** `openecg.load_codec()` still loads codec_v6.
+> - **Default since openecg 0.12.0.** `openecg.load_codec()` and `OnnxCodec()` load
+>   codec_v7. codec_v6 stays bundled.
 
 ## What changed
 1. **Teachers.** We fit a linear probe on the frozen pooled features of each teacher, then

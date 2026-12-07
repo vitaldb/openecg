@@ -88,27 +88,31 @@ trained heads (the model keeps separate frame+beat heads — heterogeneous label
 make a single trained head impractical, and a merged-head ablation showed a small beat
 cost for no frame gain).
 
-The bundled codec is **codec_v6** (`openecg.load_codec()`, 1.16 M params), trained
-on **pure real, human-expert annotations only** — including **lydus cardiologist
-hospital rhythm** — no synthetic, no pseudo-labels. Held-out:
+The bundled codec is **codec_v7** (`openecg.load_codec()`, 1.16 M params). Its frame
+and beat heads come from codec_v6, which was trained on pure real, human-expert
+annotations only. The rhythm head is additionally distilled from two ECG foundation
+models: CARMEN-Base (174 M) and ECGFounder. Held-out results:
 
-- **frame** boundary macro-F1 **0.855** (**0.867** excl. 10 broken-label LUDB windows),
-  median timing **11.1 ms** (LUDB, 500 Hz)
-- **beat** sinus F1 **0.99** / VPC **0.929** (MIT-BIH DS2)
-- **rhythm** on real hospital ECG (lydus-test, n=22 229) macro **0.797**; cross-cohort
-  audit on **CODE-test** (827, Brazil cardiologist gold) macro **0.767** — avb/afib
-  generalise (AUROC 0.99), bbb is at the single-lead-II ceiling (AUROC 0.946)
+- **frame:** boundary macro-F1 **0.854**, or **0.867** excluding 10 broken-label LUDB
+  windows; median timing **11.0 ms** (LUDB, 500 Hz)
+- **beat:** VPC F1 **0.948** (MIT-BIH DS2)
+- **rhythm on real hospital ECG:** lydus-test (n = 22 229) macro-F1 **0.796**
+- **rhythm across cohorts (lead II):**
+  - PTB-XL macro-F1 **0.80** on fold10 and **0.72** on id9 (v6: 0.63 / 0.57)
+  - CODE-test macro-F1 **0.786**, bbb F1 0.51 → **0.83**
+  - Hannun Zio-patch AF AUROC **0.925**
 
-**v6 over v5: a structural-prior FRAME upgrade.** The frame head is retrained with a
-**data-derived physiological structure loss** — from LUDB labels the waves P/QRS/T
-*never directly touch* (a baseline sample always separates them), so the loss penalizes
-forbidden wave→wave transitions + adds a total-variation contiguity term, directly
-fixing the over-segmentation that capped frame quality. This lifts boundary-F1
-**0.829 → 0.855 (+0.026)** and timing 11.6 → 11.1 ms — breaking the prior
-"annotation-noise ceiling". The beat & rhythm heads are then re-derived on the new
-backbone (frozen-head, +vitaldb VPC and natural-prior), recovering them to VPC 0.929 /
-rhythm 0.797 (small ~0.01 cost). Earlier codec_v5 was a pure rhythm-calibration upgrade
-(bbb 0.618 → 0.651). See the [model card](openecg/models/codec_v6_MODEL_CARD.md).
+**v7 over v6: a cross-cohort RHYTHM upgrade by foundation-model distillation.** We fit
+linear probes on the frozen teachers and fine-tune the codec against their out-of-fold
+soft labels. Self-distillation to v6 on the frame and beat heads keeps delineation and
+beat typing. Ambulatory Holter windows keep AF detection on patch ECG.
+
+Known trade-off: CODE-test 1st-degree AVB recall falls (14/21 → 6/21). Those cases are
+borderline, with PR around 200–230 ms. `openecg.report(sig, avb_pr_ms=200)` adds an
+opt-in PR-interval rule that uses the guideline definition (PR > 200 ms); whether it
+helps depends on how a cohort codes 1st-degree AVB. See the
+[v7 model card](openecg/models/codec_v7_MODEL_CARD.md). codec_v6 is still bundled:
+`load_codec("…/codec_v6.pt")` or `OnnxCodec(version="v6")`.
 `encode()` auto rank-normalizes its input. Deploy artifacts (int8 ONNX) ship in
 `openecg/models/`.
 
