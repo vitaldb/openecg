@@ -2,7 +2,7 @@
 
 Algorithm: Makowski's gradient-thresholded QRS detector, vendored from
 NeuroKit2's ``_ecg_findpeaks_neurokit`` (Makowski 2020). Validated on
-MIT-BIH Arrhythmia DB at micro-F1 = 0.994 (48 records, lead 0, 100 ms
+MIT-BIH Arrhythmia DB at micro-F1 = 0.990 (48 records, lead 0, 100 ms
 tolerance per AAMI EC57); see ``scripts/validate_qrs_mitdb.py``.
 
 Pipeline (all stages stride-1, single pass):
@@ -37,8 +37,25 @@ License notice (NeuroKit2 algorithm, MIT-licensed):
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 from openecg.dsp import butter, filtfilt, find_peaks
+
+# The Rust core (``openecg._core``, built from ``rust/crates/openecg-py``) runs the same
+# algorithm bit-exactly (MIT-BIH: identical peaks and widths on all 48 records) and is the
+# implementation used when present. The NumPy code below is the reference and the fallback
+# for platforms without a binary wheel; OPENECG_PURE_PYTHON=1 forces it.
+try:
+    if os.environ.get("OPENECG_PURE_PYTHON"):
+        raise ImportError
+    from openecg import _core
+except ImportError:  # pragma: no cover - depends on the installed wheel
+    _core = None
+
+
+def _f64_bytes(x) -> bytes:
+    return np.ascontiguousarray(x, dtype="<f8").tobytes()
 
 
 def _highpass_05(signal: np.ndarray, fs: int) -> np.ndarray:
@@ -137,6 +154,17 @@ def measure_qrs_widths(
         with the in-window median of successful measurements (or
         ``default_width_ms`` when no peak measured successfully).
     """
+    if _core is not None:
+        w, on, off = _core.measure_qrs_widths(
+            _f64_bytes(np.ravel(np.asarray(signal, dtype=np.float64))), float(fs),
+            np.asarray(peaks, dtype=np.int64).ravel().tolist(),
+            search_window_ms=search_window_ms, isoelectric_window_ms=isoelectric_window_ms,
+            baseline_multiplier=baseline_multiplier, smooth_ms=smooth_ms,
+            physiological_min_ms=physiological_min_ms, default_width_ms=default_width_ms)
+        w = np.asarray(w, dtype=np.float64)
+        if return_boundaries:
+            return w, np.asarray(on, dtype=np.int64), np.asarray(off, dtype=np.int64)
+        return w
     sig = np.asarray(signal, dtype=np.float64)
     peaks_arr = np.asarray(peaks, dtype=np.int64)
     if sig.size == 0 or peaks_arr.size == 0:
@@ -282,20 +310,33 @@ def detect_qrs(
             ``return_widths=return_boundaries=True``→ (peaks, widths_ms,
                                                        qrs_on, qrs_off)
     """
+    if _core is not None:
+        sig = np.asarray(signal, dtype=np.float64).ravel()
+        found = _core.detect_qrs(
+            _f64_bytes(sig), float(fs), smoothwindow_ms=smoothwindow_ms,
+            avgwindow_ms=avgwindow_ms, gradthreshweight=gradthreshweight,
+            minlenweight=minlenweight, mindelay_ms=mindelay_ms, highpass=highpass)
+        if found is None:  # early exit
+            return _no_beats(return_widths, return_boundaries)
+        peaks = np.asarray(found, dtype=np.int64)
+        if not return_widths and not return_boundaries:
+            return peaks
+        return _with_widths(sig, fs, peaks, return_widths, return_boundaries)
+
     sig = np.asarray(signal, dtype=np.float64)
     if sig.size == 0:
-        return np.empty(0, dtype=np.int64)
+        return _no_beats(return_widths, return_boundaries)
 
     # NaN-safe: linear interp over any NaNs.
     nan_mask = np.isnan(sig)
     if nan_mask.all():
-        return np.empty(0, dtype=np.int64)
+        return _no_beats(return_widths, return_boundaries)
     if nan_mask.any():
         idx = np.arange(sig.size)
         sig = np.interp(idx, idx[~nan_mask], sig[~nan_mask])
 
     if sig.size < max(8, int(0.05 * fs)):
-        return np.empty(0, dtype=np.int64)
+        return _no_beats(return_widths, return_boundaries)
 
     proc = _highpass_05(sig, fs) if highpass else sig
 
@@ -316,18 +357,18 @@ def detect_qrs(
     end_qrs = np.where(diff_mask == -1)[0]
 
     if beg_qrs.size == 0 or end_qrs.size == 0:
-        return np.empty(0, dtype=np.int64)
+        return _no_beats(return_widths, return_boundaries)
 
     # Discard QRS-ends that precede the first QRS-start, and clip ends
     # to the same count as begs.
     end_qrs = end_qrs[end_qrs > beg_qrs[0]]
     num_qrs = min(beg_qrs.size, end_qrs.size)
     if num_qrs == 0:
-        return np.empty(0, dtype=np.int64)
+        return _no_beats(return_widths, return_boundaries)
 
     region_lens = end_qrs[:num_qrs] - beg_qrs[:num_qrs]
     if region_lens.size == 0:
-        return np.empty(0, dtype=np.int64)
+        return _no_beats(return_widths, return_boundaries)
     min_len = float(np.mean(region_lens)) * minlenweight
 
     accepted: list[int] = []
@@ -380,6 +421,18 @@ def detect_qrs(
 
     if not return_widths and not return_boundaries:
         return peaks
+    return _with_widths(sig, fs, peaks, return_widths, return_boundaries)
+
+
+def _no_beats(return_widths, return_boundaries):
+    """Early exit (no usable signal / no QRS region): empty results in the requested shape."""
+    peaks = np.empty(0, dtype=np.int64)
+    if not return_widths and not return_boundaries:
+        return peaks
+    return _with_widths(np.empty(0), 1, peaks, return_widths, return_boundaries)
+
+
+def _with_widths(sig, fs, peaks, return_widths, return_boundaries):
     out = measure_qrs_widths(sig, fs, peaks, return_boundaries=return_boundaries)
     if return_boundaries and return_widths:
         widths_ms, qrs_on, qrs_off = out

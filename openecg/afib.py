@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from openecg import qrs as _qrs
 from openecg.qrs import detect_qrs
 
 
@@ -286,6 +287,12 @@ def afib_score(signal, fs: int) -> dict:
       ``vetoed`` (bool), ``main_fire`` (bool), ``safety_fire`` (bool).
     Useful for debugging or building visualizations.
     """
+    if _qrs._core is not None:
+        out = _qrs._core.afib_score(
+            _qrs._f64_bytes(np.ravel(np.asarray(signal, dtype=np.float64))), float(fs))
+        out["rr_ms"] = np.asarray(out["rr_ms"], dtype=np.float64)
+        out["widths_ms"] = np.asarray(out["widths_ms"], dtype=np.float64)
+        return out
     peaks, widths = detect_qrs(signal, fs, return_widths=True)
     rr_ms = np.diff(peaks) * (1000.0 / fs) if len(peaks) >= 2 else np.array([])
     out = dict(

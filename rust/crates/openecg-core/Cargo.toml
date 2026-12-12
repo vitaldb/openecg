@@ -1,0 +1,19 @@
+[package]
+name = "openecg-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "openecg signal algorithms (QRS detection, QRS width, rule-based AFib) in Rust"
+repository = "https://github.com/vitaldb/openecg"
+
+# No dependencies on purpose: this crate is linked into vrnserver and Vital Recorder, and a
+# dependency (or a feature switched on in a shared one) changes the whole program that uses it.
+[dependencies]
+
+[dev-dependencies]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
