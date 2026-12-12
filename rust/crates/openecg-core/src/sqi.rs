@@ -114,6 +114,10 @@ pub(crate) fn band_ratio(seg: &[f64], mean: f64, fs: f64) -> f64 {
 /// [`STEP_MAX`], are likely artefacts (see [`crate::Beat::is_artifact`]).
 pub const CONSISTENCY_MIN: f64 = 0.7;
 pub const STEP_MAX: f64 = 0.7;
+/// [`crate::stream::Beat::qrs_prob`] below this flags the beat (codec on only).
+pub const QRS_PROB_MIN: f64 = 0.5;
+/// Recommended [`crate::stream::StreamParams::codec_sqi`] gate.
+pub const CODEC_SQI: f64 = 0.95;
 
 /// Largest Pearson correlation of the beat's ±100 ms high-passed waveform with that of any
 /// other R peak in `peaks` (all peaks of the current context, past and lookahead). Real

@@ -102,14 +102,14 @@ fn afib_score<'py>(py: Python<'py>, signal: &Bound<'_, PyAny>, fs: f64, fast: bo
     Ok(d)
 }
 
-/// Experimental. QrsStream(fs, context_s=10, step_s=1, lookahead_s=1.5, fast=True, sqi=True):
-/// push(bytes|seq) -> list of (r_index, width_ms, qrs_on, qrs_off, sqi, consistency, step,
-/// is_artifact) for the beats that became
-/// final; flush() -> the rest; reset() after a long break.
-type PyBeat = (u64, f64, u64, u64, f64, f64, f64, bool);
+/// QrsStream(fs, context_s=10, step_s=1, lookahead_s=1.5, fast=True, sqi=True,
+/// memory_beats=256, codec_sqi=0): push(bytes|seq) -> list of (r_index, width_ms, qrs_on,
+/// qrs_off, sqi, consistency, step, is_artifact, qrs_prob) for the beats that became final;
+/// flush() -> the rest; reset() after a long break.
+type PyBeat = (u64, f64, u64, u64, f64, f64, f64, bool, f64);
 
 fn beat(b: &core::Beat) -> PyBeat {
-    (b.index, b.width_ms, b.on, b.off, b.sqi, b.consistency, b.step, b.is_artifact())
+    (b.index, b.width_ms, b.on, b.off, b.sqi, b.consistency, b.step, b.is_artifact(), b.qrs_prob)
 }
 
 #[pyclass(name = "QrsStream")]
@@ -118,22 +118,49 @@ struct PyQrsStream(core::QrsStream);
 #[pymethods]
 impl PyQrsStream {
     #[new]
-    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true, memory_beats=256))]
-    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool, memory_beats: usize) -> PyResult<Self> {
+    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true, memory_beats=256, codec_sqi=0.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool, memory_beats: usize, codec_sqi: f64) -> PyResult<Self> {
         let qrs = core::QrsParams { fast, ..Default::default() };
-        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi, memory_beats };
+        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi, memory_beats, codec_sqi };
         Ok(PyQrsStream(core::QrsStream::new(fs, p).map_err(err)?))
     }
-    fn push(&mut self, x: &Bound<'_, PyAny>) -> PyResult<Vec<PyBeat>> {
+    fn push(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<PyBeat>> {
         let x = f64s(x)?;
-        Ok(self.0.push(&x).iter().map(beat).collect())
+        let s = &mut self.0;
+        Ok(py.detach(|| s.push(&x)).iter().map(beat).collect())
     }
-    fn flush(&mut self) -> Vec<PyBeat> {
-        self.0.flush().iter().map(beat).collect()
+    fn flush(&mut self, py: Python<'_>) -> Vec<PyBeat> {
+        let s = &mut self.0;
+        py.detach(|| s.flush()).iter().map(beat).collect()
     }
     fn reset(&mut self) {
         self.0.reset()
     }
+}
+
+/// codec_v7 (int8) per-sample logits of a window sampled at 500 Hz (at most 5120 samples):
+/// (frame, beat, rhythm) as little-endian float32 bytes of shape (n, 4), (n, 6), (n, 6).
+#[pyfunction]
+fn codec_logits(py: Python<'_>, signal: &Bound<'_, PyAny>) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+    let x = f64s(signal)?;
+    let c = core::codec::Codec::v7().map_err(PyValueError::new_err)?;
+    let l = py.detach(|| c.logits(&x)).map_err(PyValueError::new_err)?;
+    let b = |v: &[f32]| -> Py<PyAny> {
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        pyo3::types::PyBytes::new(py, &bytes).into_any().unbind()
+    };
+    Ok((b(&l.frame), b(&l.beat), b(&l.rhythm)))
+}
+
+/// For each sample index in `at`, the largest codec_v7 QRS probability within ±`half`
+/// samples, on a 500 Hz window.
+#[pyfunction]
+#[pyo3(signature = (signal, at, half=20))]
+fn codec_qrs_prob(py: Python<'_>, signal: &Bound<'_, PyAny>, at: Vec<usize>, half: usize) -> PyResult<Vec<f64>> {
+    let x = f64s(signal)?;
+    let c = core::codec::Codec::v7().map_err(PyValueError::new_err)?;
+    py.detach(|| c.qrs_prob(&x, &at, half)).map_err(PyValueError::new_err)
 }
 
 #[pymodule]
@@ -142,9 +169,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(measure_qrs_widths, m)?)?;
     m.add_function(wrap_pyfunction!(afib_score, m)?)?;
     m.add_class::<PyQrsStream>()?;
+    m.add_function(wrap_pyfunction!(codec_logits, m)?)?;
+    m.add_function(wrap_pyfunction!(codec_qrs_prob, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("SQI_THRESHOLD", core::sqi::SQI_THRESHOLD)?;
     m.add("CONSISTENCY_MIN", core::sqi::CONSISTENCY_MIN)?;
     m.add("STEP_MAX", core::sqi::STEP_MAX)?;
+    m.add("QRS_PROB_MIN", core::sqi::QRS_PROB_MIN)?;
+    m.add("CODEC_SQI", core::sqi::CODEC_SQI)?;
     Ok(())
 }

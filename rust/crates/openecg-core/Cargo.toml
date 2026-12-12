@@ -1,15 +1,23 @@
 [package]
 name = "openecg-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
 description = "openecg signal algorithms (QRS detection, QRS width, rule-based AFib) in Rust"
 repository = "https://github.com/vitaldb/openecg"
+exclude = ["weights/codec_v7.oecw"]
 
 # No dependencies on purpose: this crate is linked into vrnserver and Vital Recorder, and a
 # dependency (or a feature switched on in a shared one) changes the whole program that uses it.
 [dependencies]
+
+[features]
+# codec_v7 network inference (embeds 2 MB of int8/float32 weights). Off by default.
+codec = []
+# Also embed the original float32 weights (4.9 MB): `Codec::v7_f32()`, PyTorch parity tests,
+# writing the int8 file. Development only: the float file is not in the published crate.
+codec-f32 = ["codec"]
 
 [dev-dependencies]
 

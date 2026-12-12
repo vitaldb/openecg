@@ -9,9 +9,11 @@ vrnserver and Vital Recorder.
 | `detect_qrs`, `detect_qrs_opt`, `detect_qrs_with(&QrsParams)` | `openecg.detect_qrs` |
 | `measure_qrs_widths`, `measure_qrs_widths_with(&WidthParams)` | `openecg.measure_qrs_widths` |
 | `is_afib`, `afib_score`, `afib_score_with` | `openecg.is_afib`, `openecg.afib_score` |
+| `QrsStream` (streaming beats, SQI, artefact flag) | `openecg._core.QrsStream` |
+| `codec::Codec` (feature `codec`) | `openecg._core.codec_logits`, `codec_qrs_prob` |
 
 Inputs are `f64` slices (NaN allowed) and a sampling rate in Hz (`Res<T> = Result<T, String>`).
-The crate has **no dependencies**. It must not panic: clippy denies `unwrap`/`expect`/`panic`,
+The crate has **no dependencies** (the `codec` feature adds none either). It must not panic: clippy denies `unwrap`/`expect`/`panic`,
 and `tests/no_panic.rs` feeds it empty, NaN, ±inf, flat and huge inputs at sampling rates from
 NaN and 0 to 1e9. Sampling rates outside [1, 100000] Hz are an `Err`.
 
@@ -151,10 +153,8 @@ PPV 0.9992 (all beats: 0.9891 / 0.9971).
 
 Electrode-motion noise is the case these features cannot handle: it repeats like a rhythm.
 NSTDB 118/119 use exactly that noise, which is why neither the SQI nor the flag helps there
-at ≤ 0 dB. On the same records, checking that codec_v7's frame head labels the pick as QRS
-gave PPV 0.984 at 12 dB and 0.883 at 6 dB (SQI: 0.943 / 0.761), at about 1.2 ms CPU per
-second of ECG (PyTorch). A Rust port of the codec is the next step if that is wanted. At 0 dB
-and below, only another channel helps (a pulse following the beat on PLETH/ART).
+at ≤ 0 dB. The codec check below does help. At 0 dB and below, only another channel helps
+(a pulse following the beat on PLETH/ART).
 
 CPU per second of ECG (stream, MIT-BIH at 360 Hz, best of 3 runs, CPU time):
 
@@ -172,6 +172,73 @@ same values up to rounding. The detector's medians use selection rather than a f
 which gives the same values. Together these cut the stream cost from 0.43 to 0.16 ms per
 second, and the beats, widths and scores are the same as before.
 
+## Codec check (`StreamParams::codec_sqi`, feature `codec`)
+
+The crate feature `codec` adds `openecg_core::codec`, the codec_v7 network (1.2 M parameters)
+in plain Rust, embedded in the binary as `weights/codec_v7_int8.oecq` (2.0 MB). The token-level
+convolutions and the transformer's linear layers run in int8. Weights are scaled per output
+channel and activations per token, both symmetric to ±127. Products are summed exactly in i32
+with AVX2 `madd` and then scaled back. The tokenizer, attention, softmax, GELU, the
+sample-level refine and the heads stay float32 (register-tiled AVX2/FMA kernel). The CPU is
+checked at run time; without AVX2 the same arithmetic runs in portable code.
+
+The original float32 weights (`weights/codec_v7.oecw`, 4.9 MB, exported from `codec_v7.pt`)
+stay in the repository but not in the published crate. Feature `codec-f32` embeds them as
+well: `Codec::v7_f32()` gives the same logits as PyTorch to 2e-5, and a test checks that the
+int8 file is exactly `Codec::quantize()` of them. Against the float32 network:
+
+| | int8 (shipped) | old onnxruntime int8 (removed) |
+|---|---|---|
+| fixture window: sample labels same / max frame-logit error | 0.9994 / 0.17 | 0.998 / 0.32 |
+| MIT-BIH, 6 records × 2 min, `encode_stream` labels same (frame / beat / rhythm) | 0.997 / 0.999 / 0.996 | 0.965 / 0.990 / 0.994 |
+| stream Se / PPV, MIT-BIH and NSTDB, gate 0.95 / 0.99 / every step | same to ±0.001 | — |
+
+Time per run, one core:
+
+| | float32 | int8 |
+|---|---|---|
+| one token convolution (k = 7) | 0.75 ms | 0.36 ms |
+| one QKV projection | 0.32 ms | 0.20 ms |
+| whole check (5 s window, 3 beats) | 10.9 ms | 8.8 ms |
+
+The whole check gains only 1.25x because the parts that stay float32 (attention and its
+softmax, GELU) are now most of the time.
+
+With `codec_sqi > 0`, the stream runs the network on the last 5 s (resampled to 500 Hz) in every
+step where a new beat has `sqi` below the gate. It sets `Beat::qrs_prob`: the largest
+probability, within ±40 ms of the R peak, of the QRS frame class or of a PVC, paced or fusion
+beat (beat head). The frame head alone rejects about half of MIT-BIH's PVCs and paced beats.
+`qrs_prob < QRS_PROB_MIN` (0.5) makes `is_artifact()` true. `CODEC_SQI` (0.95) is the
+recommended gate; 0 (the default) turns the check off.
+
+Keeping beats with SQI ≥ 0.67 and not flagged (gate 0.95: the shipped int8 network, from
+`scripts/validate_rust_core.py`; every step: float32, which int8 matches to ±0.001):
+
+| | without codec | codec, gate 0.95 | codec, every step |
+|---|---|---|---|
+| MIT-BIH Se / PPV | 0.9853 / 0.9992 | 0.9849 / 0.9996 | 0.9844 / 0.9997 |
+| NSTDB 12 dB Se / PPV | 0.966 / 0.945 | 0.966 / 0.980 | 0.964 / 0.986 |
+| NSTDB 6 dB Se / PPV | 0.746 / 0.761 | 0.726 / 0.850 | 0.719 / 0.873 |
+| NSTDB 0 dB Se / PPV | 0.410 / 0.478 | 0.373 / 0.521 | 0.367 / 0.540 |
+| em noise only, beats/min | 34.3 | 26.7 | — |
+| steps the network runs (clean MIT-BIH) | 0 | 5 % | 100 % |
+| CPU per s of ECG | 0.16 ms | 0.67 ms (float32 0.75) | about 12 ms (float32) |
+
+10 s windows cost 2.5x more than 5 s and were not more accurate. The last transformer layer and
+the sample-level layers run only for the tokens and samples around the beats being checked;
+everything else runs at roughly half the AVX2 peak of the core, so batching several beds
+together would not help on a CPU. On a 3.2 h operating-room record, the gate ran the network in
+5.5 % of the steps. The 10 beats it flagged beyond the SQI and artefact flags had an arterial
+pulse 80–450 ms later in 3 of 9 cases (kept beats: 99.7 %).
+
+`scripts/export_codec_weights.py` writes the float32 weight file and the parity fixture from
+the packaged `codec_v7.pt`; then
+`cargo test --release -p openecg-core --features codec-f32 --lib write_int8_weights -- --ignored`
+writes the int8 file. Python (`openecg._core`, built with the feature): `codec_logits(x500)`,
+`codec_qrs_prob(x500, at, half=20)`, `QrsStream(..., codec_sqi=0.95)`;
+`openecg.load_codec_rust()` / `openecg.deploy.RustCodec` plug it into `openecg.encode` and
+`openecg.report` (the default there when the core is built).
+
 ## Re-running the evaluation
 
 `python scripts/validate_rust_core.py` re-measures everything above: MIT-BIH parity and
@@ -181,7 +248,8 @@ is not present). Run it on every `core-v*` tag.
 ## Build
 
 ```sh
-cargo test --release                       # core tests incl. no-panic sweep
+cargo test --release -p openecg-core       # core tests incl. no-panic sweep
+cargo test --release --features openecg-core/codec-f32   # plus the codec, PyTorch parity
 cargo run --release --example bench -p openecg-core
 PYO3_PYTHON=python cargo build --release -p openecg-py
 cp target/release/lib_core.so ../openecg/_core.abi3.so   # local dev; wheels via maturin

@@ -45,14 +45,20 @@ pub struct Beat {
     pub consistency: f64,
     /// Baseline step across the beat relative to its amplitude; see [`crate::sqi::step_ratio`].
     pub step: f64,
+    /// Largest probability, within ±40 ms of the R peak, that the codec_v7 network sees a beat
+    /// (QRS frame, or a PVC, paced or fusion beat; see [`crate::codec::Codec::qrs_prob`] and
+    /// [`StreamParams::codec_sqi`]). NaN when the network did not run.
+    pub qrs_prob: f64,
 }
 
 impl Beat {
     /// The beat matches no other beat (context or remembered) or is a step edge: likely noise
     /// or an artefact (square wave, calibration pulse). Flags 0.24 % of true beats on clean
     /// MIT-BIH (1.7 % of PVCs). False when the quality features are off (NaN).
+    /// With the codec on, also when the network does not see a QRS at the beat
+    /// (`qrs_prob` < [`crate::sqi::QRS_PROB_MIN`]).
     pub fn is_artifact(&self) -> bool {
-        self.consistency < crate::sqi::CONSISTENCY_MIN || self.step > crate::sqi::STEP_MAX
+        self.consistency < crate::sqi::CONSISTENCY_MIN || self.step > crate::sqi::STEP_MAX || self.qrs_prob < crate::sqi::QRS_PROB_MIN
     }
 }
 
@@ -68,11 +74,16 @@ pub struct StreamParams {
     /// Waveforms of this many previously emitted beats are remembered for the
     /// consistency feature, so that an ectopic beat matches an earlier one of its kind.
     pub memory_beats: usize,
+    /// Check new beats with the codec_v7 network (crate feature `codec`) in every step where
+    /// one of them has `sqi` below this value: 0 never (default), above 1 always,
+    /// [`crate::sqi::CODEC_SQI`] (0.95) recommended. One run covers the last 5 s and costs
+    /// about 12 ms CPU; with the gate it runs in 5 % of the steps of clean ECG.
+    pub codec_sqi: f64,
 }
 
 impl Default for StreamParams {
     fn default() -> Self {
-        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256 }
+        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256, codec_sqi: 0.0 }
     }
 }
 
@@ -109,6 +120,17 @@ impl QrsStream {
         let (context, step, lookahead) = (secs(p.context_s, "context_s")?, secs(p.step_s, "step_s")?, secs(p.lookahead_s, "lookahead_s")?);
         if lookahead + step >= context {
             return Err("context_s must exceed step_s + lookahead_s".into());
+        }
+        if p.codec_sqi.is_nan() || p.codec_sqi < 0.0 {
+            return Err(format!("codec_sqi must be >= 0; got {}", p.codec_sqi));
+        }
+        #[cfg(not(feature = "codec"))]
+        if p.codec_sqi > 0.0 {
+            return Err("codec_sqi > 0 needs openecg-core built with the `codec` feature".into());
+        }
+        #[cfg(feature = "codec")]
+        if p.codec_sqi > 0.0 {
+            crate::codec::Codec::v7()?;
         }
         let mindelay = ms_to_samples(p.qrs.mindelay_ms, fs);
         Ok(QrsStream { fs, p, context, step, lookahead, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8), waves: std::collections::VecDeque::new() })
@@ -180,7 +202,7 @@ impl QrsStream {
         let w = measure_qrs_widths_with(win, self.fs, &new, &WidthParams::default()).unwrap_or_default();
         // the detector's own NaN-interpolated and high-passed window (no second filtering)
         let quality = self.p.sqi && !new.is_empty();
-        let raw = if quality { det.sig } else { vec![] };
+        let raw = det.sig;
         let hp = if quality && det.hp.len() == win.len() {
             det.hp
         } else if quality {
@@ -224,7 +246,15 @@ impl QrsStream {
                 sqi,
                 consistency: cons,
                 step,
+                qrs_prob: f64::NAN,
             });
+        }
+        #[cfg(feature = "codec")]
+        if self.p.codec_sqi > 0.0 && out.iter().any(|b| b.sqi.is_nan() || b.sqi < self.p.codec_sqi) {
+            let at: Vec<usize> = new.clone();
+            for (b, q) in out.iter_mut().zip(codec_qrs(&raw, self.fs, &at)) {
+                b.qrs_prob = q;
+            }
         }
         out
     }
@@ -236,6 +266,43 @@ impl QrsStream {
             self.start += drop as u64;
         }
     }
+}
+
+/// Seconds of signal the codec sees, ending at the newest sample. 5 s is as accurate as 10 s on
+/// MIT-BIH and NSTDB (the beats checked sit 1.5–2.5 s before the end) at 40 % of the cost.
+#[cfg(feature = "codec")]
+const CODEC_WINDOW_S: f64 = 5.0;
+
+/// codec_v7 beat probability at window samples `at` (window sampled at `fs`): the last
+/// [`CODEC_WINDOW_S`] are resampled linearly to 500 Hz. NaN where it cannot be computed.
+#[cfg(feature = "codec")]
+fn codec_qrs(x: &[f64], fs: f64, at: &[usize]) -> Vec<f64> {
+    use crate::codec::{Codec, CODEC_FS, MAX_SAMPLES};
+    let nan = || vec![f64::NAN; at.len()];
+    let Ok(c) = Codec::v7() else { return nan() };
+    if x.len() < 2 {
+        return nan();
+    }
+    let r = fs / CODEC_FS; // input samples per output sample
+    let span = (x.len() - 1) as f64;
+    let m = ((span / r).floor() as usize + 1).min((CODEC_WINDOW_S * CODEC_FS) as usize).min(MAX_SAMPLES);
+    let t0 = span - (m - 1) as f64 * r; // input time of the first output sample
+    let y: Vec<f64> = (0..m)
+        .map(|j| {
+            let t = t0 + j as f64 * r;
+            let i = (t.floor() as usize).min(x.len() - 2);
+            let f = t - i as f64;
+            x[i] * (1.0 - f) + x[i + 1] * f
+        })
+        .collect();
+    let idx: Vec<Option<usize>> = at.iter().map(|&p| {
+        let j = ((p as f64 - t0) / r).round();
+        (j >= 0.0 && (j as usize) < m).then_some(j as usize)
+    }).collect();
+    let valid: Vec<usize> = idx.iter().flatten().copied().collect();
+    let Ok(q) = c.qrs_prob(&y, &valid, (0.04 * CODEC_FS) as usize) else { return nan() };
+    let mut it = q.into_iter();
+    idx.iter().map(|o| if o.is_some() { it.next().unwrap_or(f64::NAN) } else { f64::NAN }).collect()
 }
 
 #[cfg(test)]
@@ -279,7 +346,7 @@ mod tests {
             assert!(a.windows(2).all(|w| w[1].index > w[0].index));
             assert!(a.iter().all(|b| b.on <= b.index && b.index <= b.off && b.width_ms > 0.0));
             for frames in [&[1usize][..], &[7], &[137, 1, 999], &[(fs as usize) / 2 + 3]] {
-                assert_eq!(a, run(&x, fs, frames), "fs={fs} frames={frames:?}");
+                assert_eq!(format!("{a:?}"), format!("{:?}", run(&x, fs, frames)), "fs={fs} frames={frames:?}"); // NaN-aware
             }
         }
     }
@@ -299,7 +366,7 @@ mod tests {
         let _ = s.push(&x[..5000]);
         s.reset();
         assert_eq!(s.samples_seen(), 0);
-        assert_eq!(run(&x, fs, &[333]), beats);
+        assert_eq!(format!("{:?}", run(&x, fs, &[333])), format!("{beats:?}"));
     }
 
     #[test]
@@ -316,8 +383,30 @@ mod tests {
         assert!(off.iter().all(|b| b.sqi.is_nan() && !b.is_artifact()));
     }
 
+    #[cfg(feature = "codec")]
+    #[test]
+    fn codec_checks_beats() {
+        let fs = 360.0;
+        let p = StreamParams { codec_sqi: 2.0, ..Default::default() };
+        let x = ecg((30.0 * fs) as usize, fs, 0..0);
+        let mut s = QrsStream::new(fs, p).unwrap();
+        let mut b = s.push(&x);
+        b.extend(s.flush());
+        let checked: Vec<_> = b.iter().filter(|b| b.qrs_prob.is_finite()).collect();
+        assert!(checked.len() * 10 > b.len() * 9, "{} of {} checked", checked.len(), b.len());
+        let low = checked.iter().filter(|b| b.qrs_prob < crate::sqi::QRS_PROB_MIN).count();
+        assert!(low * 20 < checked.len(), "{low} of {} beats rejected by the codec", checked.len());
+        // gate: clean beats above the gate are not checked
+        let mut s = QrsStream::new(fs, StreamParams { codec_sqi: 1e-9, ..Default::default() }).unwrap();
+        assert!(s.push(&x).iter().all(|b| b.qrs_prob.is_nan() || b.sqi.is_nan() || b.sqi < 1e-9));
+    }
+
     #[test]
     fn bad_parameters_are_errors() {
+        assert!(QrsStream::new(360.0, StreamParams { codec_sqi: f64::NAN, ..Default::default() }).is_err());
+        assert!(QrsStream::new(360.0, StreamParams { codec_sqi: -1.0, ..Default::default() }).is_err());
+        #[cfg(not(feature = "codec"))]
+        assert!(QrsStream::new(360.0, StreamParams { codec_sqi: 0.95, ..Default::default() }).is_err());
         assert!(QrsStream::new(f64::NAN, StreamParams::default()).is_err());
         assert!(QrsStream::new(0.5, StreamParams::default()).is_err());
         let p = StreamParams { context_s: 2.0, ..Default::default() };

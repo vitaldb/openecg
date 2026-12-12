@@ -5,7 +5,7 @@ Sections (each prints a table):
      identical R peaks and QRS widths, time.
   2. MIT-BIH streaming (QrsStream) vs whole-record and 40 s / 3 s segments.
   3. NSTDB 118/119 at 24…−6 dB (noisy minutes only): streaming, without and with the
-     per-beat SQI threshold.
+     per-beat SQI threshold, the artefact flag and (when built with it) the codec check.
   4. is_afib on the private Lydus / CODE-test bench windows (skipped when not present).
   5. Inputs without any ECG (NSTDB noise, white noise, square wave, calibration pulse, flat):
      beats per minute before and after the quality flags.
@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import collections
 import os
 import sys
 import time
@@ -89,8 +90,12 @@ def stream(sig, fs, **kw):
     for i in range(0, len(sig), step):
         out += s.push(f64b(sig[i:i + step]))
     out += s.flush()
-    a = np.asarray(out, dtype=float).reshape(-1, 8)
-    return a[:, 0].astype(np.int64), a[:, 4], a[:, 7] > 0   # r, sqi, is_artifact
+    a = np.asarray(out, dtype=float).reshape(-1, 9)
+    return a[:, 0].astype(np.int64), a[:, 4], a[:, 7] > 0   # r, sqi, is_artifact (incl. codec when on)
+
+
+HAS_CODEC = hasattr(core, "codec_qrs_prob")
+CODEC = dict(codec_sqi=core.CODEC_SQI) if HAS_CODEC else None
 
 
 def segments(sig, fs, interval=40, overlap=3):
@@ -144,7 +149,7 @@ def section1():
 
 def section2():
     print("\n## 2. MIT-BIH streaming (fast detector)")
-    res = {k: Score() for k in ("whole record", "segments 40/3 s", "stream ctx 10 s", "stream, sqi & !artifact", "stream ctx 5 s")}
+    res = collections.defaultdict(Score)
     secs = 0.0
     for rid in mitdb.all_record_ids():
         rec = mitdb.load_record(rid)
@@ -157,6 +162,7 @@ def section2():
             "segments 40/3 s": lambda: segments(sig, fs),
             "stream ctx 10 s": lambda: stream(sig, fs)[0],
             "stream, sqi & !artifact": lambda: (lambda r: r[0][(r[1] >= core.SQI_THRESHOLD) & ~r[2]])(stream(sig, fs)),
+            **({"  + codec (gate 0.95)": lambda: (lambda r: r[0][(r[1] >= core.SQI_THRESHOLD) & ~r[2]])(stream(sig, fs, **CODEC))} if HAS_CODEC else {}),
             "stream ctx 5 s": lambda: stream(sig, fs, context_s=5.0, lookahead_s=1.0)[0],
         }
         for k, fn in fns.items():
@@ -179,9 +185,10 @@ def nstdb_record(name: str) -> Path:
 def section3():
     import wfdb
     thr = core.SQI_THRESHOLD
-    print(f"\n## 3. NSTDB 118/119 (electrode motion), noisy minutes only: stream ctx 10 s — all beats | SQI >= {thr} | SQI and not artifact")
+    print(f"\n## 3. NSTDB 118/119 (electrode motion), noisy minutes only: stream ctx 10 s — all beats | SQI >= {thr} | SQI and not artifact"
+          + (" | + codec (gate 0.95)" if HAS_CODEC else ""))
     for snr in SNRS:
-        a, b, c = Score(), Score(), Score()
+        a, b, c, e = Score(), Score(), Score(), Score()
         for base in ("118", "119"):
             path = nstdb_record(f"{base}e{snr}")
             r = wfdb.rdrecord(str(path))
@@ -197,13 +204,17 @@ def section3():
             a.add(gt, pk[inn], tol)
             b.add(gt, pk[inn & (sq >= thr)], tol)
             c.add(gt, pk[inn & (sq >= thr) & ~art], tol)
-        print(f"  {snr.replace('_', '-'):>3} dB  {a.row()[:-12]}| {b.row()[:-12]}| {c.row()[:-12]}")
+            if HAS_CODEC:
+                pk2, sq2, art2 = stream(sig, fs, **CODEC)
+                inn2 = noisy[np.clip(pk2, 0, sig.size - 1)]
+                e.add(gt, pk2[inn2 & (sq2 >= thr) & ~art2], tol)
+        print(f"  {snr.replace('_', '-'):>3} dB  {a.row()[:-12]}| {b.row()[:-12]}| {c.row()[:-12]}" + (f"| {e.row()[:-12]}" if HAS_CODEC else ""))
 
 
 def section5():
     import wfdb
     fs = 360
-    print("\n## 5. Input without ECG, 180 s: beats per minute — all | SQI ok | not artifact | both")
+    print("\n## 5. Input without ECG, 180 s: beats per minute — all | SQI ok | not artifact | both" + (" | + codec" if HAS_CODEC else ""))
     t = np.arange(180 * fs) / fs
     rng = np.random.default_rng(0)
     inputs = {f"NSTDB {k}": wfdb.rdrecord(str(_nstdb_noise(k))).p_signal[:180 * fs, 0] for k in ("em", "ma", "bw")}
@@ -212,7 +223,11 @@ def section5():
     for name, x in inputs.items():
         pk, sq, art = stream(x, fs)
         ok = sq >= core.SQI_THRESHOLD
-        print(f"  {name:24s} {len(pk) / 3:5.1f} | {ok.sum() / 3:5.1f} | {(~art).sum() / 3:5.1f} | {(ok & ~art).sum() / 3:5.1f}")
+        line = f"  {name:24s} {len(pk) / 3:5.1f} | {ok.sum() / 3:5.1f} | {(~art).sum() / 3:5.1f} | {(ok & ~art).sum() / 3:5.1f}"
+        if HAS_CODEC:
+            _, sq2, art2 = stream(x, fs, **CODEC)
+            line += f" | {((sq2 >= core.SQI_THRESHOLD) & ~art2).sum() / 3:5.1f}"
+        print(line)
 
 
 def _nstdb_noise(name: str) -> Path:
