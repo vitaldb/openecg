@@ -11,6 +11,7 @@ vrnserver and Vital Recorder.
 | `is_afib`, `afib_score`, `afib_score_with` | `openecg.is_afib`, `openecg.afib_score` |
 | `QrsStream` (streaming beats, SQI, artefact flag) | `openecg._core.QrsStream` |
 | `codec::Codec` (feature `codec`) | `openecg._core.codec_logits`, `codec_qrs_prob` |
+| `codec::classify_beats` (beat types, feature `codec`) | `openecg._core.codec_classify_beats` |
 
 Inputs are `f64` slices (NaN allowed) and a sampling rate in Hz (`Res<T> = Result<T, String>`).
 The crate has **no dependencies** (the `codec` feature adds none either). It must not panic: clippy denies `unwrap`/`expect`/`panic`,
@@ -253,6 +254,57 @@ writes the int8 file. Python (`openecg._core`, built with the feature): `codec_l
 `codec_qrs_prob(x500, at, half=20)`, `QrsStream(..., codec_sqi=0.95)`;
 `openecg.load_codec_rust()` / `openecg.deploy.RustCodec` plug it into `openecg.encode` and
 `openecg.report` (the default there when the core is built).
+
+## Beat types (`codec::classify_beats`, feature `codec`)
+
+`classify_beats(x, fs, at, margin_s)` gives, for each R peak in `at` (for instance the beats of
+`QrsStream`), the codec_v7 beat-head probabilities (none, sinus, PVC, paced, fusion, unknown) and
+rhythm-head probabilities (sinus, AVB, paced, AF, BBB, ventricular), averaged over ±40 ms, plus
+`qrs_prob`. `BeatClass::kind()` is the most likely type, ignoring `none`. The signal is resampled
+to 500 Hz and cut into windows of up to 10.24 s. Each beat gets at least `margin_s` of context on
+both sides, and only the samples around the beats run through the sample-level layers
+(`Codec::beats`).
+
+The codec's training labels map supraventricular beats (A, a, J, S) to sinus, so it does not
+detect them. An RR prematurity rule fits poorly:
+
+| RR rule | INCART S Se / PPV | DS2 S Se / PPV |
+|---|---|---|
+| RR < 0.85 × median of the previous 8, off in AF | 0.89 / 0.33 | 0.10 / 0.29 |
+
+Most DS2 S beats are in record 232, where they are not premature.
+
+Beats of `QrsStream(codec_sqi = 0.95)`, `margin_s` = 1, ±150 ms matching. The evaluation sets
+are held out from codec training:
+- MIT-BIH DS2 (22 records);
+- INCART I09–I23, lead II (the test split of the codec's training cache; the codec trained on
+  I24–I75).
+
+Low-SQI and artefact beats count as unclassified.
+
+| | MIT-BIH DS2 | INCART I09–I23 |
+|---|---|---|
+| beats found, Se / PPV | 0.9931 / 0.9983 | 0.9719 / 0.9981 |
+| sinus (N, AAMI N class) Se / PPV | 0.990 / 0.952 | 0.961 / 0.983 |
+| PVC (AAMI V class) Se / PPV | 0.933 / 0.958 | 0.810 / 0.968 |
+| true beats left unclassified (low SQI or artefact) | 0.37 % | 1.45 % |
+
+N PPV includes the supraventricular beats called sinus.
+
+`margin_s` hardly matters:
+- 1 s against 2 s gives the same type for 99.2 % (MIT-BIH) and 99.3 % (INCART) of beats;
+- the class Se/PPV above move by at most 0.006;
+- 0.5 s is also within that.
+
+CPU on a 3.2 h operating-room record (14,153 beats, one core):
+
+| | ms per s of ECG |
+|---|---|
+| whole recording in one call, `margin_s` 1 / 0.5 / 2 | 2.8 / 2.6 / 3.8 |
+| calls of 10 s every 8 s, beats of the middle 8 s | 3.5 |
+| calls of 15 s every 10 s, beats of the middle 10 s | 5.6 (two windows per call) |
+| for comparison: `QrsStream` with SQI and codec gate | 0.27 |
+| full logits (`Codec::logits`) on 10 s windows every 6 s | 10.8 |
 
 ## Re-running the evaluation
 

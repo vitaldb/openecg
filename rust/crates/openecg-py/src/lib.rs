@@ -153,6 +153,28 @@ fn codec_logits(py: Python<'_>, signal: &Bound<'_, PyAny>) -> PyResult<(Py<PyAny
     Ok((b(&l.frame), b(&l.beat), b(&l.rhythm)))
 }
 
+/// codec_v7 (int8) beat classes at the R peaks `at` (sample indices) of a signal of any length
+/// sampled at `fs`: windows of up to 10.24 s at 500 Hz, each beat with at least `margin_s` of
+/// context on both sides. Returns (beat, rhythm, qrs_prob) as little-endian float64 bytes of
+/// shape (n, 6), (n, 6), (n,): mean beat-head probabilities (none, sinus, PVC, paced, fusion,
+/// unknown) and rhythm-head probabilities (sinus, AVB, paced, AF, BBB, ventricular) over ±40 ms,
+/// and the codec QRS probability; NaN for an index outside the signal.
+#[pyfunction]
+#[pyo3(signature = (signal, fs, at, margin_s=1.0))]
+fn codec_classify_beats(py: Python<'_>, signal: &Bound<'_, PyAny>, fs: f64, at: Vec<usize>, margin_s: f64) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+    let x = f64s(signal)?;
+    let r = py.detach(|| core::codec::classify_beats(&x, fs, &at, margin_s)).map_err(PyValueError::new_err)?;
+    let bytes = |it: &mut dyn Iterator<Item = f64>| -> Py<PyAny> {
+        let v: Vec<u8> = it.flat_map(|f| f.to_le_bytes()).collect();
+        pyo3::types::PyBytes::new(py, &v).into_any().unbind()
+    };
+    Ok((
+        bytes(&mut r.iter().flat_map(|b| b.beat)),
+        bytes(&mut r.iter().flat_map(|b| b.rhythm)),
+        bytes(&mut r.iter().map(|b| b.qrs_prob)),
+    ))
+}
+
 /// For each sample index in `at`, the largest codec_v7 QRS probability within ±`half`
 /// samples, on a 500 Hz window.
 #[pyfunction]
@@ -171,6 +193,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyQrsStream>()?;
     m.add_function(wrap_pyfunction!(codec_logits, m)?)?;
     m.add_function(wrap_pyfunction!(codec_qrs_prob, m)?)?;
+    m.add_function(wrap_pyfunction!(codec_classify_beats, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("SQI_THRESHOLD", core::sqi::SQI_THRESHOLD)?;
     m.add("CONSISTENCY_MIN", core::sqi::CONSISTENCY_MIN)?;

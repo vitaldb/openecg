@@ -25,6 +25,11 @@ fn all_calls(x: &[f64], fs: f64) {
     let _ = afib_score(x, fs);
     let odd = QrsParams { smoothwindow_ms: 0.0, avgwindow_ms: -5.0, mindelay_ms: f64::NAN, minlenweight: f64::INFINITY, ..Default::default() };
     let _ = detect_qrs_with(x, fs, &odd);
+    #[cfg(feature = "codec")]
+    for m in [0.0, 1.0, 4.0, 5.0, f64::NAN] {
+        let _ = codec::classify_beats(x, fs, &[0, x.len() / 2, x.len(), usize::MAX], m);
+        let _ = codec::classify_beats(x, fs, &peaks, m);
+    }
 }
 
 #[test]

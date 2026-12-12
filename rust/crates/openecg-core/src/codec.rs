@@ -21,9 +21,19 @@ pub const MAX_SAMPLES: usize = 5120;
 /// Frame classes: other, P, QRS, T.
 pub const FRAME_QRS: usize = 2;
 /// Beat classes: none, sinus, PVC, paced, fusion, unknown.
+pub const BEAT_NONE: usize = 0;
+pub const BEAT_SINUS: usize = 1;
 pub const BEAT_PVC: usize = 2;
 pub const BEAT_PACED: usize = 3;
 pub const BEAT_FUSION: usize = 4;
+pub const BEAT_UNKNOWN: usize = 5;
+/// Rhythm classes: sinus, AVB, paced, AF, BBB, ventricular.
+pub const RHYTHM_SINUS: usize = 0;
+pub const RHYTHM_AVB: usize = 1;
+pub const RHYTHM_PACED: usize = 2;
+pub const RHYTHM_AF: usize = 3;
+pub const RHYTHM_BBB: usize = 4;
+pub const RHYTHM_VENTRICULAR: usize = 5;
 
 const D: usize = 128;
 const HEADS: usize = 4;
@@ -33,8 +43,10 @@ const PS: usize = 10;
 const TOK_K: usize = 20;
 const TOK_PAD: usize = 5;
 const N_FRAME: usize = 4;
-const N_BEAT: usize = 6;
-const N_RHYTHM: usize = 6;
+/// Number of beat classes.
+pub const N_BEAT: usize = 6;
+/// Number of rhythm classes.
+pub const N_RHYTHM: usize = 6;
 
 /// The shipped network: int8 weights for the token-level convolutions and the transformer's
 /// linear layers, float32 for the rest (`weights/codec_v7_int8.oecq`, 2 MB).
@@ -922,29 +934,148 @@ impl Codec {
     /// beat. The frame head alone misses about half of the PVCs and paced beats of MIT-BIH,
     /// which the beat head recognises. The sample-level layers run only near those samples.
     pub fn qrs_prob(&self, x500: &[f64], at: &[usize], half: usize) -> Res<Vec<f64>> {
+        Ok(self.beats(x500, at, half)?.into_iter().map(|b| b.qrs_prob).collect())
+    }
+
+    /// For each sample index in `at` of a window sampled at [`CODEC_FS`], the beat and rhythm
+    /// heads' class probabilities averaged over ±`half` samples, and [`Codec::qrs_prob`]. The
+    /// sample-level layers run only near those samples, so this costs about as much as
+    /// `qrs_prob` (one 10 s window: 24 ms with 3 beats, 28 ms with 12, against 60 ms for
+    /// [`Codec::logits`]). [`BeatClass::NAN`] for an index outside the window.
+    pub fn beats(&self, x500: &[f64], at: &[usize], half: usize) -> Res<Vec<BeatClass>> {
         let n = x500.len();
-        let ranges: Vec<(usize, usize)> = at.iter().map(|&p| (p.saturating_sub(half).min(n), (p + half + 1).min(n))).collect();
+        let range = |p: usize| (p.saturating_sub(half).min(n), p.saturating_add(half + 1).min(n));
+        let ranges: Vec<(usize, usize)> = at.iter().map(|&p| range(p)).collect();
         let rows = Self::rows_for(&ranges, n.div_ceil(PS));
         let (tok, t) = self.tokens(x500, Some(&rows))?;
         Ok(at
             .iter()
             .map(|&p| {
-                let (lo, hi) = (p.saturating_sub(half).min(n), (p + half + 1).min(n));
-                if lo >= hi {
-                    return f64::NAN;
+                let (lo, hi) = range(p);
+                if p >= n || lo >= hi {
+                    return BeatClass::NAN;
                 }
                 let h = self.samples(&tok, t, lo, hi);
-                let (f, b) = (self.frame.apply(&h), self.beat.apply(&h));
-                f.chunks_exact(N_FRAME)
-                    .zip(b.chunks_exact(N_BEAT))
-                    .map(|(fr, br)| {
-                        let ectopic = softmax_at(br, BEAT_PVC) + softmax_at(br, BEAT_PACED) + softmax_at(br, BEAT_FUSION);
-                        softmax_at(fr, FRAME_QRS).max(ectopic)
-                    })
-                    .fold(0.0, f64::max)
+                let (f, b, r) = (self.frame.apply(&h), self.beat.apply(&h), self.rhythm.apply(&h));
+                let mut out = BeatClass { beat: [0.0; N_BEAT], rhythm: [0.0; N_RHYTHM], qrs_prob: 0.0 };
+                let k = (hi - lo) as f64;
+                for ((fr, br), rr) in f.chunks_exact(N_FRAME).zip(b.chunks_exact(N_BEAT)).zip(r.chunks_exact(N_RHYTHM)) {
+                    let (pb, pr) = (softmax::<N_BEAT>(br), softmax::<N_RHYTHM>(rr));
+                    for (o, v) in out.beat.iter_mut().zip(&pb) {
+                        *o += v / k;
+                    }
+                    for (o, v) in out.rhythm.iter_mut().zip(&pr) {
+                        *o += v / k;
+                    }
+                    let ectopic = pb[BEAT_PVC] + pb[BEAT_PACED] + pb[BEAT_FUSION];
+                    out.qrs_prob = out.qrs_prob.max(softmax_at(fr, FRAME_QRS).max(ectopic));
+                }
+                out
             })
             .collect())
     }
+}
+
+/// What the codec sees at one beat (see [`Codec::beats`] and [`classify_beats`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeatClass {
+    /// Beat head, mean probability over ±40 ms of the R peak: none, sinus, PVC, paced, fusion,
+    /// unknown (indices `BEAT_*`). The training labels map supraventricular beats (A, a, J, S)
+    /// to sinus, so the head does not tell them apart.
+    pub beat: [f64; N_BEAT],
+    /// Rhythm head, mean probability over the same samples: sinus, AVB, paced, AF, BBB,
+    /// ventricular (indices `RHYTHM_*`).
+    pub rhythm: [f64; N_RHYTHM],
+    /// As [`Codec::qrs_prob`]: the largest probability that the network sees a beat there.
+    pub qrs_prob: f64,
+}
+
+impl BeatClass {
+    /// Not computed (index outside the signal, or input too short).
+    pub const NAN: BeatClass = BeatClass { beat: [f64::NAN; N_BEAT], rhythm: [f64::NAN; N_RHYTHM], qrs_prob: f64::NAN };
+
+    /// The most likely beat type, ignoring `none`: one of `BEAT_SINUS`, `BEAT_PVC`,
+    /// `BEAT_PACED`, `BEAT_FUSION`, `BEAT_UNKNOWN`; `None` if not computed.
+    pub fn kind(&self) -> Option<usize> {
+        if self.beat.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        (BEAT_SINUS..N_BEAT).max_by(|&a, &b| self.beat[a].total_cmp(&self.beat[b]))
+    }
+}
+
+/// Classify the beats at sample indices `at` of a signal of any length sampled at `fs`.
+///
+/// The signal is resampled linearly to 500 Hz and cut into windows of up to
+/// [`MAX_SAMPLES`] samples (10.24 s), placed so that every beat has at least `margin_s` seconds
+/// of signal on both sides inside its window (less only at the ends of the signal); only
+/// windows that hold beats are computed. With `margin_s` = 1 a long recording costs about
+/// 2.8 ms CPU per second of signal (one core, int8; 3.8 ms with 2 s). The margin hardly
+/// matters: 1 s against 2 s gives the same beat type for 99.2 % of MIT-BIH beats and 99.3 % of
+/// INCART beats, and the same per-class Se/PPV to ±0.006 (see the crate README). The beat and
+/// rhythm heads are averaged over ±40 ms of each beat.
+///
+/// Returns one [`BeatClass`] per entry of `at`, in the same order ([`BeatClass::NAN`] for
+/// an index outside the signal). Errors for an invalid `fs` or `margin_s` outside [0, 4].
+pub fn classify_beats(x: &[f64], fs: f64, at: &[usize], margin_s: f64) -> Res<Vec<BeatClass>> {
+    crate::dsp::check_fs(fs)?;
+    if !(0.0..=4.0).contains(&margin_s) {
+        return Err(format!("margin_s must be in [0, 4], got {margin_s}"));
+    }
+    let c = Codec::v7()?;
+    let mut out = vec![BeatClass::NAN; at.len()];
+    if x.len() < 2 {
+        return Ok(out);
+    }
+    let r = fs / CODEC_FS; // input samples per output sample
+    let n = ((x.len() - 1) as f64 / r).floor() as usize + 1;
+    let y: Vec<f64> = (0..n)
+        .map(|j| {
+            let t = j as f64 * r;
+            let i = (t.floor() as usize).min(x.len() - 2);
+            let f = t - i as f64;
+            x[i] * (1.0 - f) + x[i + 1] * f
+        })
+        .collect();
+    // beats in time order, as 500 Hz indices
+    let mut order: Vec<(usize, usize)> = at
+        .iter()
+        .enumerate()
+        .filter(|&(_, &p)| p < x.len())
+        .map(|(k, &p)| (((p as f64 / r).round() as usize).min(n - 1), k))
+        .collect();
+    order.sort_unstable();
+    let w = MAX_SAMPLES.min(n);
+    let m = ((margin_s * CODEC_FS).round() as usize).min((w - 1) / 2);
+    let mut i = 0;
+    while i < order.len() {
+        let s = order[i].0.saturating_sub(m).min(n - w);
+        let e = s + w;
+        // beats with enough context on the right (or at the end of the signal)
+        let last = if e == n { n } else { e - m };
+        let mut j = i;
+        while j < order.len() && order[j].0 < last {
+            j += 1;
+        }
+        let j = j.max(i + 1);
+        let local: Vec<usize> = order[i..j].iter().map(|&(p, _)| p - s).collect();
+        let res = c.beats(&y[s..e], &local, 20)?;
+        for (&(_, k), b) in order[i..j].iter().zip(res) {
+            out[k] = b;
+        }
+        i = j;
+    }
+    Ok(out)
+}
+
+fn softmax<const K: usize>(r: &[f32]) -> [f64; K] {
+    let m = r.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut p = [0.0; K];
+    for (o, &v) in p.iter_mut().zip(r) {
+        *o = (v as f64 - m).exp();
+    }
+    let s: f64 = p.iter().sum();
+    p.map(|v| v / s)
 }
 
 fn softmax_at(r: &[f32], k: usize) -> f64 {
@@ -1126,6 +1257,63 @@ mod tests {
         c.quantize();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/weights/codec_v7_int8.oecq");
         std::fs::write(path, c.to_int8_bytes().unwrap()).unwrap();
+    }
+
+    /// `beats` gives the head probabilities of the full forward pass, averaged over ±half.
+    #[test]
+    fn beats_match_full_logits() {
+        let (x, _, _, _) = fixture();
+        let c = Codec::v7().unwrap();
+        let l = c.logits(&x).unwrap();
+        let at = [0usize, 100, 2500, x.len() - 1, x.len() + 5];
+        let b = c.beats(&x, &at, 20).unwrap();
+        let q = c.qrs_prob(&x, &at, 20).unwrap();
+        for (&p, (bc, &qp)) in at.iter().zip(b.iter().zip(&q)) {
+            if p >= x.len() {
+                assert!(bc.kind().is_none() && bc.qrs_prob.is_nan() && qp.is_nan());
+                continue;
+            }
+            let (lo, hi) = (p.saturating_sub(20), (p + 21).min(x.len()));
+            let mean = |v: &[f32], k: usize, j: usize| v[lo * k..hi * k].chunks_exact(k).map(|r| softmax_at(r, j)).sum::<f64>() / (hi - lo) as f64;
+            for (j, v) in bc.beat.iter().enumerate() {
+                assert!((v - mean(&l.beat, N_BEAT, j)).abs() < 1e-5, "{p} beat {j}");
+            }
+            for (j, v) in bc.rhythm.iter().enumerate() {
+                assert!((v - mean(&l.rhythm, N_RHYTHM, j)).abs() < 1e-5, "{p} rhythm {j}");
+            }
+            assert!((bc.beat.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+            assert_eq!(bc.qrs_prob, qp);
+            assert!(matches!(bc.kind(), Some(k) if (BEAT_SINUS..N_BEAT).contains(&k)));
+        }
+    }
+
+    #[test]
+    fn classify_beats_windows() {
+        let (x, _, _, _) = fixture();
+        let c = Codec::v7().unwrap();
+        // one window at 500 Hz: the same as `beats`
+        let at = [30usize, 1200, 4000, 4990];
+        let one = classify_beats(&x, CODEC_FS, &at, 1.0).unwrap();
+        assert_eq!(one, c.beats(&x, &at, 20).unwrap());
+        // a long signal: every beat computed, in the order given, whatever the margin
+        let long: Vec<f64> = x.iter().chain(&x).chain(&x).chain(&x).copied().collect();
+        let at: Vec<usize> = (0..long.len()).step_by(397).rev().chain([long.len()]).collect();
+        for m in [0.0, 0.5, 1.0, 2.0, 4.0] {
+            let r = classify_beats(&long, CODEC_FS, &at, m).unwrap();
+            assert_eq!(r.len(), at.len());
+            assert!(r[..at.len() - 1].iter().all(|b| b.kind().is_some() && b.qrs_prob.is_finite()), "margin {m}");
+            assert!(r[at.len() - 1].kind().is_none());
+        }
+        // a beat with the full margin inside its window: the same as on that window alone
+        let r = classify_beats(&long, CODEC_FS, &[7000], 1.0).unwrap();
+        assert_eq!(r[0], c.beats(&long[6500..6500 + MAX_SAMPLES], &[500], 20).unwrap()[0]);
+        // another rate, empty input, bad arguments
+        let half: Vec<f64> = long.iter().step_by(2).copied().collect();
+        assert!(classify_beats(&half, 250.0, &[100, 5000], 1.0).unwrap().iter().all(|b| b.kind().is_some()));
+        assert!(classify_beats(&[], 250.0, &[0], 1.0).unwrap()[0].kind().is_none());
+        assert!(classify_beats(&x, 250.0, &[0], -1.0).is_err());
+        assert!(classify_beats(&x, 250.0, &[0], f64::NAN).is_err());
+        assert!(classify_beats(&x, 0.0, &[0], 1.0).is_err());
     }
 
     #[test]
