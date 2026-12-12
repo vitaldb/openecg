@@ -280,96 +280,72 @@ def bundled_model_path() -> Path:
     return p
 
 
-# -- ONNX-backed layered codec (onnxruntime + numpy, no torch) --------------
+# -- Rust-core layered codec (numpy only, no torch) --------------------------
 
-CODEC_SEQ = 5000          # samples per window the bundled codec expects (10 s @ 500 Hz)
-CODEC_FS = 500            # native sample rate of the codec ONNX graph
-
-
-def bundled_codec_onnx_path(version: str = "v7") -> Path:
-    """Path to the int8 ONNX layered codec shipped inside the package.
-
-    ``codec_{version}_int8.onnx`` (~3.6 MB) carries all three heads
-    (frame / beat / rhythm). Raises ``FileNotFoundError`` if missing.
-    """
-    p = Path(__file__).resolve().parent / "models" / f"codec_{version}_int8.onnx"
-    if not p.exists():
-        raise FileNotFoundError(
-            f"Bundled ONNX codec not found at {p}. Export it with "
-            f"`python -m scripts.export_encoder_onnx`, or pass an explicit path."
-        )
-    return p
+CODEC_SEQ = 5000          # samples per window encode_stream feeds (10 s @ 500 Hz)
+CODEC_FS = 500            # native sample rate of the codec
+CODEC_MAX = 5120          # longest window the network takes in one pass (512 tokens)
 
 
-class OnnxCodec:
-    """ONNX-backed layered codec — a torch-free drop-in for ``model=``.
+def rust_codec_available() -> bool:
+    """True when the compiled core (``openecg._core``) is in use (not disabled with
+    ``OPENECG_PURE_PYTHON=1``) and carries the codec."""
+    from openecg import qrs
+    return qrs._core is not None and hasattr(qrs._core, "codec_logits")
 
-    Loads the bundled int8 codec (~3.6 MB, all three heads) via
-    ``onnxruntime`` and exposes :meth:`encode` returning a
-    :class:`~openecg.layered.LayeredCodec`, so it plugs straight into
-    :func:`openecg.encode` / :func:`openecg.encode_stream` /
-    :func:`openecg.report` without PyTorch::
 
-        >>> from openecg.deploy import OnnxCodec
+class RustCodec:
+    """codec_v7 on the Rust core — a torch-free drop-in for ``model=``.
+
+    The core ships the codec with int8 convolutions and linear layers (weights scaled per
+    output channel, activations per token; attention, refine and heads in float32). Against
+    the float32 PyTorch checkpoint it agrees on 99.94 % of the sample labels, and the stream's
+    beat check gives the same Se/PPV on MIT-BIH and NSTDB to ±0.001. The float32 original stays
+    in ``openecg/models/codec_v7.pt`` (``openecg.load_codec()``, needs torch)::
+
+        >>> from openecg.deploy import RustCodec
         >>> import openecg
-        >>> codec = openecg.encode(sig_500hz, fs=500, model=OnnxCodec())
-        >>> report = openecg.report(sig_500hz, fs=500, model=OnnxCodec())
+        >>> codec = openecg.encode(sig_500hz, fs=500, model=RustCodec())
+        >>> report = openecg.report(sig_500hz, fs=500, model=RustCodec())
 
-    Deploy footprint: ``onnxruntime`` (~15 MB) + ``numpy``. Native rate is
-    500 Hz with a fixed 10-s (5000-sample) window; shorter input is
-    zero-padded, longer input is handled window-by-window by
-    ``encode_stream`` (which feeds this exactly 5000 samples per call).
+    Native rate 500 Hz. Windows up to 5120 samples run in one pass (rank-normalised inside
+    the core, like ``encode``); longer input is cut into 5000-sample windows, the last one
+    aligned to the end of the signal. ``encode_stream`` feeds 5000 samples per call.
     """
 
     SEQ = CODEC_SEQ
 
-    def __init__(self, onnx_path: str | Path | None = None, *,
-                 version: str = "v7", providers: list[str] | None = None):
-        import onnxruntime as ort  # local: keep onnxruntime optional
-        if onnx_path is None:
-            onnx_path = bundled_codec_onnx_path(version)
-        self.path = str(onnx_path)
-        self._sess = ort.InferenceSession(
-            self.path, providers=providers or ["CPUExecutionProvider"])
-        self._inp = self._sess.get_inputs()[0].name
-        # Map outputs by name so we never depend on graph output ordering.
-        names = [o.name for o in self._sess.get_outputs()]
-        self._idx = {head: next(i for i, n in enumerate(names) if head in n)
-                     for head in ("frame", "beat", "rhythm")}
+    def __init__(self):
+        if not rust_codec_available():
+            raise ImportError("openecg._core with the codec is not available (build rust/crates/openecg-py)")
+        from openecg import qrs
+        self._core = qrs._core
+
+    def _labels(self, x: np.ndarray):
+        f, b, r = self._core.codec_logits(np.ascontiguousarray(x, dtype="<f8").tobytes())
+        n = x.size
+        return (np.frombuffer(f, "<f4").reshape(n, 4).argmax(1).astype(np.uint8),
+                np.frombuffer(b, "<f4").reshape(n, 6).argmax(1).astype(np.uint8),
+                np.frombuffer(r, "<f4").reshape(n, 6).argmax(1).astype(np.uint8))
 
     def encode(self, signal: np.ndarray, fs: int = CODEC_FS):
         from openecg.layered import LayeredCodec
-        from openecg.eval import ALL_SUPER_QRS_CLASSES, SUPER_OTHER, SUPER_QRS
+        from openecg.eval import ALL_SUPER_QRS_CLASSES
 
-        sig = np.asarray(signal, dtype=np.float32).ravel()
+        sig = np.asarray(signal, dtype=np.float64).ravel()
         n = int(sig.size)
-        # The codec was trained on per-window rank-normalized input; normalize
-        # here so raw ECG "just works" (rank_normalize is idempotent).
-        sig = np.asarray(rank_normalize(sig), dtype=np.float32)
-        if sig.size >= self.SEQ:
-            x = sig[:self.SEQ]
+        if n <= CODEC_MAX:
+            frame, beat, rhythm = self._labels(sig)
         else:
-            x = np.zeros(self.SEQ, dtype=np.float32)
-            x[:sig.size] = sig
-        outs = self._sess.run(None, {self._inp: x[None, :].astype(np.float32)})
-
-        def _arg(head, n_keep):
-            a = outs[self._idx[head]][0].argmax(-1).astype(np.uint8)
-            return a[:n_keep]
-
-        frame = _arg("frame", min(n, self.SEQ))
-        beat = _arg("beat", min(n, self.SEQ))
-        rhythm = _arg("rhythm", min(n, self.SEQ))
-        if n > self.SEQ:                       # only via direct >10 s encode()
-            pad = n - self.SEQ
-            frame = np.concatenate([frame, np.full(pad, SUPER_OTHER, np.uint8)])
-            beat = np.concatenate([beat, np.zeros(pad, np.uint8)])
-            rhythm = np.concatenate([rhythm, np.zeros(pad, np.uint8)])
+            frame, beat, rhythm = (np.zeros(n, np.uint8) for _ in range(3))
+            starts = list(range(0, n - self.SEQ, self.SEQ)) + [n - self.SEQ]
+            for s0 in starts:
+                f, b, r = self._labels(sig[s0:s0 + self.SEQ])
+                frame[s0:s0 + self.SEQ], beat[s0:s0 + self.SEQ], rhythm[s0:s0 + self.SEQ] = f, b, r
         # Beat layer is QRS-gated (mirror LayeredPredictor.encode).
         qrs_mask = np.isin(frame, ALL_SUPER_QRS_CLASSES)
         beat = np.where(qrs_mask, beat, 0).astype(np.uint8)
-        channels = np.stack([frame, beat, rhythm], axis=0)
-        return LayeredCodec(fs=int(fs), channels=channels)
+        return LayeredCodec(fs=int(fs), channels=np.stack([frame, beat, rhythm], axis=0))
 
 
 class Inference:
@@ -474,8 +450,8 @@ __all__ = [
     "preprocess_window",
     "logits_to_boundaries",
     "bundled_model_path",
-    "bundled_codec_onnx_path",
-    "OnnxCodec",
+    "rust_codec_available",
+    "RustCodec",
     "CODEC_SEQ",
     "CODEC_FS",
     "Inference",

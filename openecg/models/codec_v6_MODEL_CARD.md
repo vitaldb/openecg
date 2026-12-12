@@ -113,5 +113,8 @@ genuine single-lead limit below, not a detection failure.
 | `codec_v6.pt` | 4.9 MB | torch checkpoint (`openecg.load_codec()` default) |
 | `codec_v6_int8.onnx` | ~3.8 MB | dynamic int8; `openecg.report()` / `OnnxCodec` default |
 
+> The int8 ONNX file was removed in openecg 0.13 (the torch-free codec is now the Rust core's
+> int8 codec_v7); the float32 `.pt` checkpoint stays.
+
 ONNX I/O: input `signal (batch, 5000)` float32 (rank-normalized); outputs
 `frame_logits (B,5000,4)`, `beat_logits (B,5000,6)`, `rhythm_logits (B,5000,6)`.

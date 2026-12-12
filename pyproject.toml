@@ -1,6 +1,6 @@
 [project]
 name = "openecg"
-version = "0.12.0"
+version = "0.13.0"
 description = "Clinically-grounded discrete tokenization and per-frame wave segmentation for electrocardiograms"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,6 +28,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Medical Science Apps.",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Operating System :: OS Independent",
+    "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -65,15 +66,14 @@ stage2 = [
 # only by `openecg.delineate.run`.
 delineate = ["neurokit2>=0.2.7", "scipy>=1.11"]
 
-# Inference runtimes for deploy — TFLite for the boundary detector
-# (`openecg.deploy.Inference`, ~5 MB wheel) and onnxruntime for the int8
-# layered codec (`openecg.deploy.OnnxCodec` / `openecg.report`, ~3.6 MB
-# model). PyTorch is NOT required at inference time for either.
-deploy = ["tflite-runtime>=2.14", "onnxruntime>=1.17", "numpy>=1.26"]
+# Inference runtime for deploy — TFLite for the boundary detector
+# (`openecg.deploy.Inference`, ~5 MB wheel). The layered codec runs without
+# PyTorch on the Rust core (`openecg._core`, `openecg.deploy.RustCodec`).
+deploy = ["tflite-runtime>=2.14", "numpy>=1.26"]
 
-# Agent-facing structured report (`openecg.report`) on the torch-free int8
-# ONNX codec — the minimal lightweight path: onnxruntime + numpy only.
-report = ["onnxruntime>=1.17", "numpy>=1.26"]
+# Agent-facing structured report (`openecg.report`): the codec runs on the
+# Rust core, so numpy is all it needs.
+report = ["numpy>=1.26"]
 
 # Dev-only: PyTorch → TFLite conversion for `openecg.deploy.export_boundary_tflite`.
 deploy-export = [
@@ -90,7 +90,6 @@ all = [
     "huggingface-hub>=0.20",
     "neurokit2>=0.2.7",
     "tflite-runtime>=2.14",
-    "onnxruntime>=1.17",
 ]
 
 [project.urls]
@@ -106,51 +105,28 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
 
-# Include the model binaries even though they are git-ignored (they're
-# force-added to the repo). Needed so both sdist and wheel carry them.
-[tool.hatch.build]
-artifacts = [
-    "openecg/models/*.tflite",
-    "openecg/models/*.pt",
-    "openecg/models/*.onnx",
-    "openecg/models/*MODEL_CARD.md",
-]
-
-[tool.hatch.build.targets.wheel]
-packages = ["openecg"]
-
-# Bundle the deployable models inside the wheel so ``openecg.deploy.Inference()``
-# and ``openecg.load_codec()`` work with no extra downloads.
-[tool.hatch.build.targets.wheel.force-include]
-"openecg/models/boundary_int8.tflite" = "openecg/models/boundary_int8.tflite"
-"openecg/models/codec_v1.pt" = "openecg/models/codec_v1.pt"
-"openecg/models/codec_v1_int8.onnx" = "openecg/models/codec_v1_int8.onnx"
-"openecg/models/codec_v1_MODEL_CARD.md" = "openecg/models/codec_v1_MODEL_CARD.md"
-"openecg/models/codec_v3.pt" = "openecg/models/codec_v3.pt"
-"openecg/models/codec_v3_int8.onnx" = "openecg/models/codec_v3_int8.onnx"
-"openecg/models/codec_v3_MODEL_CARD.md" = "openecg/models/codec_v3_MODEL_CARD.md"
-"openecg/models/codec_v4.pt" = "openecg/models/codec_v4.pt"
-"openecg/models/codec_v4_int8.onnx" = "openecg/models/codec_v4_int8.onnx"
-"openecg/models/codec_v4_MODEL_CARD.md" = "openecg/models/codec_v4_MODEL_CARD.md"
-"openecg/models/codec_v5.pt" = "openecg/models/codec_v5.pt"
-"openecg/models/codec_v5_int8.onnx" = "openecg/models/codec_v5_int8.onnx"
-"openecg/models/codec_v5_MODEL_CARD.md" = "openecg/models/codec_v5_MODEL_CARD.md"
-"openecg/models/codec_v6.pt" = "openecg/models/codec_v6.pt"
-"openecg/models/codec_v6_int8.onnx" = "openecg/models/codec_v6_int8.onnx"
-"openecg/models/codec_v6_MODEL_CARD.md" = "openecg/models/codec_v6_MODEL_CARD.md"
-"openecg/models/codec_v7.pt" = "openecg/models/codec_v7.pt"
-"openecg/models/codec_v7_int8.onnx" = "openecg/models/codec_v7_int8.onnx"
-"openecg/models/codec_v7_MODEL_CARD.md" = "openecg/models/codec_v7_MODEL_CARD.md"
-
-[tool.hatch.build.targets.sdist]
+# Mixed Python/Rust package: the pure-Python `openecg` package plus the compiled core
+# `openecg._core` (rust/crates/openecg-py: QRS detector, SQI, stream, int8 codec_v7).
+# Wheels are built per platform by .github/workflows/release.yml; without a wheel for a
+# platform, pip builds from the sdist (needs a Rust toolchain).
+[tool.maturin]
+manifest-path = "rust/crates/openecg-py/Cargo.toml"
+module-name = "openecg._core"
+python-packages = ["openecg"]
+# The model files are git-ignored (force-added to the repo); include them explicitly.
 include = [
-    "openecg/**",
-    "README.md",
-    "LICENSE",
-    "pyproject.toml",
+    { path = "openecg/models/*.tflite", format = ["sdist", "wheel"] },
+    { path = "openecg/models/*.pt", format = ["sdist", "wheel"] },
+    { path = "openecg/models/*MODEL_CARD.md", format = ["sdist", "wheel"] },
+    { path = "LICENSE", format = "sdist" },
+]
+exclude = [
+    { path = "openecg/_core*.so", format = ["sdist", "wheel"] },
+    { path = "openecg/_core*.pyd", format = ["sdist", "wheel"] },
+    { path = "**/__pycache__/**", format = ["sdist", "wheel"] },
 ]
 
 [tool.pytest.ini_options]

@@ -345,20 +345,27 @@ def load_codec(ckpt: str | None = None, device: str = "cpu"):
     return model
 
 
-def load_codec_onnx(onnx_path: str | None = None, *, version: str = "v7"):
-    """Load the bundled **int8 ONNX** layered codec as a ``model=`` argument
-    for :func:`encode` — a torch-free path that needs only ``onnxruntime``.
+def load_codec_rust():
+    """The torch-free codec: codec_v7 on the Rust core (int8, numpy only), as a ``model=``
+    argument for :func:`encode` / :func:`encode_stream` / :func:`openecg.report`.
 
         >>> import openecg
-        >>> m = openecg.load_codec_onnx()            # ~3.6 MB, no torch
+        >>> m = openecg.load_codec_rust()
         >>> codec = openecg.encode(signal_500hz, fs=500, model=m)
 
-    Same heads as :func:`load_codec` (frame / beat / rhythm) at 500 Hz; the
-    int8 graph is byte-light enough for on-device / agent deployment. See
-    :class:`openecg.deploy.OnnxCodec`.
+    See :class:`openecg.deploy.RustCodec`. The float32 original is :func:`load_codec`.
     """
-    from openecg.deploy import OnnxCodec
-    return OnnxCodec(onnx_path, version=version)
+    from openecg.deploy import RustCodec
+    return RustCodec()
+
+
+def load_codec_onnx(*_args, **_kwargs):
+    """Removed: the int8 ONNX codec is replaced by the Rust core's int8 codec. Returns
+    :func:`load_codec_rust` with a ``DeprecationWarning``."""
+    import warnings
+    warnings.warn("load_codec_onnx() is deprecated: the ONNX codec was removed; "
+                  "use load_codec_rust()", DeprecationWarning, stacklevel=2)
+    return load_codec_rust()
 
 
 def _infer_model_device(model) -> str:
@@ -431,7 +438,7 @@ class LayeredPredictor:
         # ragged tail (3668 samples -> 3660 outputs), which made encode() fall
         # into the 50 Hz upsampling path and emit garbage for any length that
         # is not a patch multiple (e.g. 7.3-s CODE strips). Zero-pad to a
-        # patch multiple (the ONNX path zero-pads too) and trim back below.
+        # patch multiple and trim back below.
         n_in = sig.size
         ps = int(getattr(self.model, "patch_size", 10) or 1)
         if n_in % ps:
@@ -703,7 +710,7 @@ def frames_to_events(frames: np.ndarray, frame_ms: int = 20
 
 
 __all__ = [
-    "encode", "encode_stream", "load_codec", "load_codec_onnx",
+    "encode", "encode_stream", "load_codec", "load_codec_rust", "load_codec_onnx",
     "LayeredCodec", "LayeredPredictor", "frames_to_events",
     "LAYER_NAMES", "N_LAYERS", "EVAL_MARGIN_S", "DEFAULT_WINDOW_S",
     "BEAT_NONE", "BEAT_SINUS", "BEAT_VPC", "BEAT_PACED", "BEAT_FUSION",

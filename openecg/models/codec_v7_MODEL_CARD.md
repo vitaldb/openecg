@@ -23,8 +23,8 @@ openecg.load_codec()  ->  frame[T], beat[T], rhythm[T]
 > - **Frame, beat and hospital rhythm hold.** Frame boundary-F1 is 0.855 → 0.854.
 >   Beat VPC F1 is 0.929 → 0.948. lydus hospital rhythm macro-F1 is 0.797 → 0.796.
 > - **AF on ambulatory patch ECG holds.** Hannun AUROC is 0.917 → 0.925.
-> - **Default since openecg 0.12.0.** `openecg.load_codec()` and `OnnxCodec()` load
->   codec_v7. codec_v6 stays bundled.
+> - **Default since openecg 0.12.0.** `openecg.load_codec()` (float32, torch) and
+>   `openecg.load_codec_rust()` (int8, Rust core) load codec_v7. codec_v6 stays bundled.
 
 ## What changed
 1. **Teachers.** We fit a linear probe on the frozen pooled features of each teacher, then
@@ -157,13 +157,25 @@ so it differs slightly from `scripts/eval_lydus_rhythm.py` in the table above.
 | file | size | notes |
 |------|------|-------|
 | `codec_v7.pt` | 4.9 MB | torch checkpoint (`openecg.load_codec("…/codec_v7.pt")`) |
-| `codec_v7_int8.onnx` | ~3.4 MB | dynamic int8; `OnnxCodec(version="v7")` |
+| `rust/crates/openecg-core/weights/codec_v7_int8.oecq` | 2.0 MB | int8, inside the Rust core; `openecg.load_codec_rust()` |
 
-The int8 model matches torch on Hannun: AF AUROC 0.925 for both, window argmax agreement 0.991.
+The original is the float32 checkpoint; the int8 file is made from it by the Rust core's
+`Codec::quantize()` (a test checks that the shipped file matches). Weights are scaled per
+output channel and activations per token. The tokenizer, attention, refine and heads stay
+float32. Against the float32 checkpoint:
+
+| | int8 (Rust core) | old int8 ONNX (removed) |
+|---|---|---|
+| fixture window: sample labels same / max frame-logit error | 0.9994 / 0.17 | 0.998 / 0.32 |
+| MIT-BIH, 6 records × 2 min, `encode_stream` labels same (frame / beat / rhythm) | 0.997 / 0.999 / 0.996 | 0.965 / 0.990 / 0.994 |
+
+The int8 ONNX graph (`codec_v7_int8.onnx`, onnxruntime) shipped up to openecg 0.12 and is
+removed.
 
 SHA-256:
 - `codec_v7.pt`: `762de655366e6d5a58e03257a8874532b21734611a828e14581ae691a7d9366c`
-- `codec_v7_int8.onnx`: `9f50e7d2129d853f4613eda5022ac716161495e0ecb844cc8d4c5ed668089341`
+- `codec_v7_int8.oecq`: `731688d57333b845c1cc8d59b257c29895eb5ef65916feb6221f262048583db7`
 
-ONNX I/O: input `signal (batch, 5000)` float32, rank-normalized. Outputs are
-`frame_logits (B,5000,4)`, `beat_logits (B,5000,6)` and `rhythm_logits (B,5000,6)`.
+Rust core I/O (`openecg._core.codec_logits`): input a window of at most 5120 samples at
+500 Hz (raw; rank-normalised inside). Outputs are frame `(n,4)`, beat `(n,6)` and rhythm
+`(n,6)` float32 logits.

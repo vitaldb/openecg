@@ -21,9 +21,9 @@ without touching the per-sample codec channels.  It fuses three sources:
     >>> rep.to_json()                           # ready for an LLM / API payload
     '{"fs": 500, "duration_s": 10.0, "rhythm": {...}, ...}'
 
-By default the codec runs through the **int8 ONNX** graph (~3.6 MB,
-``pip install openecg[deploy]`` → onnxruntime only, no PyTorch); it falls back
-to the torch checkpoint (``openecg[stage2]``) when onnxruntime is missing.  If
+By default the codec runs on the **Rust core** (int8 codec_v7 inside
+``openecg._core``, numpy only, no PyTorch); it falls back to the torch
+checkpoint (``openecg[stage2]``) when the core is not built.  If
 neither backend is installed, ``report`` degrades to a rules-only report (heart
 rate + AFib + R-peaks) and flags ``"codec_unavailable"`` instead of raising.
 """
@@ -138,23 +138,20 @@ def _beat_type_at(beat_channel, peaks, fs):
 def _resolve_codec_model(model):
     """Pick a codec backend for :func:`report`.
 
-    ``None`` prefers the **torch-free int8 ONNX** codec (~3.6 MB, only
-    onnxruntime), falling back to the torch checkpoint when onnxruntime is
-    unavailable.  ``"onnx"`` / ``"torch"`` force a backend; any other value
-    (model object, checkpoint path) is passed through to :func:`encode`.
-    Returns ``None`` to mean "let encode load its default torch codec".
+    ``None`` prefers the **torch-free Rust-core** codec (int8, numpy only),
+    falling back to the torch checkpoint when the core is not built.
+    ``"rust"`` / ``"torch"`` force a backend (``"onnx"``, removed, is an alias
+    of ``"rust"``); any other value (model object, checkpoint path) is passed
+    through to :func:`encode`.
     """
-    if isinstance(model, str) and model.lower() == "onnx":
-        from openecg.deploy import OnnxCodec
-        return OnnxCodec()
+    if isinstance(model, str) and model.lower() in ("rust", "onnx"):
+        from openecg.deploy import RustCodec
+        return RustCodec()
     if isinstance(model, str) and model.lower() in ("torch", "pt", "default"):
         return "default"
     if model is None:
-        try:
-            from openecg.deploy import OnnxCodec
-            return OnnxCodec()
-        except Exception:
-            return "default"      # onnxruntime missing -> torch path
+        from openecg.deploy import RustCodec, rust_codec_available
+        return RustCodec() if rust_codec_available() else "default"
     return model
 
 
@@ -210,9 +207,9 @@ def report(signal, fs: int = 500, *, model=None, lead_id: int = 0,
     signal : 1-D ECG at ``fs`` Hz (mV).  Any length; strips longer than
         ``window_s`` are slid through the codec via :func:`encode_stream`.
     fs : sample rate (Hz).  The bundled codec runs natively at 500 Hz.
-    model : codec backend.  ``None`` (default) prefers the **torch-free int8
-        ONNX** codec (~3.6 MB, onnxruntime only), falling back to the torch
-        ``codec_v4`` if onnxruntime is missing.  ``"onnx"`` / ``"torch"`` force
+    model : codec backend.  ``None`` (default) prefers the **torch-free
+        Rust-core** codec (int8 codec_v7, numpy only), falling back to the torch
+        checkpoint if the core is not built.  ``"rust"`` / ``"torch"`` force
         a backend; ``"rules"`` skips the codec entirely (heart-rate + AFib only,
         pure numpy); a model object / checkpoint path is passed to :func:`encode`.
     lead_id : lead index hint for the model (the codec is lead-agnostic; this

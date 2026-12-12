@@ -29,10 +29,10 @@ OpenECG ships:
 # Core (numpy-only): tokenizer + signal processing primitives
 pip install openecg
 
-# Structured report on the int8 ONNX codec — torch-free (onnxruntime + numpy)
+# Structured report on the int8 codec in the Rust core — torch-free (numpy only)
 pip install "openecg[report]"
 
-# Inference (ships int8 TFLite boundary model + ONNX codec — no torch needed)
+# Inference (int8 TFLite boundary model; the codec runs on the Rust core — no torch needed)
 pip install "openecg[deploy]"
 
 # Training / evaluation (loaders, stage2 transformer, optional NeuroKit2)
@@ -41,7 +41,9 @@ pip install "openecg[loaders,stage2]"
 
 PyTorch is **only** required for training and for `[deploy-export]`. The
 inference paths are torch-free: TFLite (`tflite-runtime`) for the boundary
-detector, ONNX (`onnxruntime`) for the layered codec and `openecg.report()`.
+detector, and the compiled Rust core (`openecg._core`, int8 codec_v7) for the
+layered codec and `openecg.report()`. Without the compiled core, the codec falls
+back to the PyTorch checkpoint.
 
 ## Quickstart
 
@@ -112,9 +114,10 @@ borderline, with PR around 200–230 ms. `openecg.report(sig, avb_pr_ms=200)` ad
 opt-in PR-interval rule that uses the guideline definition (PR > 200 ms); whether it
 helps depends on how a cohort codes 1st-degree AVB. See the
 [v7 model card](openecg/models/codec_v7_MODEL_CARD.md). codec_v6 is still bundled:
-`load_codec("…/codec_v6.pt")` or `OnnxCodec(version="v6")`.
-`encode()` auto rank-normalizes its input. Deploy artifacts (int8 ONNX) ship in
-`openecg/models/`.
+`load_codec("…/codec_v6.pt")`.
+`encode()` auto rank-normalizes its input. The torch-free codec is codec_v7 in
+int8 inside the Rust core (`openecg.load_codec_rust()`, see
+[rust/README.md](rust/README.md)); the float32 originals stay in `openecg/models/`.
 
 The three channels run in parallel at the input signal's sample rate.
 Each layer is a separate label stream at a different abstraction — wave
@@ -140,7 +143,7 @@ and the rule-based AFib check into one JSON-serialisable reading:
 
 ```python
 import openecg
-rep = openecg.report(ecg_500hz, fs=500)      # torch-free: runs the int8 ONNX codec
+rep = openecg.report(ecg_500hz, fs=500)      # torch-free: runs the int8 codec in the Rust core
 rep.summary
 # 'Sinus rhythm, HR 84 bpm, regular. No ectopy. (AFib rule: negative.)'
 rep.to_json(indent=2)                        # drop straight into an LLM / API payload
@@ -161,8 +164,8 @@ rep.to_json(indent=2)                        # drop straight into an LLM / API p
 Heart rate and R-peaks come from the validated `detect_qrs`; rhythm, beat type
 and wave intervals from the codec; AFib is an **independent rule-based second
 opinion** cross-checked against the codec's rhythm head (a disagreement raises a
-flag). By default it runs the **int8 ONNX codec** (`pip install openecg[report]`
-— onnxruntime + numpy, **no PyTorch**); `model="torch"` uses the checkpoint,
+flag). By default it runs the **int8 codec in the Rust core** (`pip install openecg[report]`
+— numpy only, **no PyTorch**); `model="torch"` uses the float32 checkpoint,
 `model="rules"` skips the codec entirely (heart rate + AFib on pure numpy).
 
 ### Continuous-use codec — 2-s edge guard

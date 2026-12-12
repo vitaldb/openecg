@@ -44,7 +44,7 @@ def _synth_paced(rr_ms: int = 750, n_beats: int = 12, amp: float = 2.0, fs: int 
 
 
 def test_rules_only_report_structure():
-    """model='rules' returns a fully-formed report with no torch/onnx."""
+    """model='rules' returns a fully-formed report with no codec."""
     sig, _ = _synth_sinus()
     rep = report(sig, fs=FS, model="rules")
     assert isinstance(rep, EcgReport)
@@ -112,21 +112,16 @@ def test_pacing_absent_on_clean_sinus():
     assert "paced_rhythm" not in rep.flags
 
 
-def _has_onnx():
-    try:
-        import onnxruntime  # noqa: F401
-        from openecg.deploy import bundled_codec_onnx_path
-        bundled_codec_onnx_path()
-        return True
-    except Exception:
-        return False
+def _has_rust_codec():
+    from openecg.deploy import rust_codec_available
+    return rust_codec_available()
 
 
-@pytest.mark.skipif(not _has_onnx(), reason="onnxruntime / bundled ONNX codec not available")
-def test_onnx_backend_fills_rhythm_and_intervals():
-    """The torch-free ONNX backend populates rhythm + wave intervals."""
+@pytest.mark.skipif(not _has_rust_codec(), reason="openecg._core with the codec not built")
+def test_rust_backend_fills_rhythm_and_intervals():
+    """The torch-free Rust-core backend populates rhythm + wave intervals."""
     sig, _ = _synth_sinus()
-    rep = report(sig, fs=FS, model="onnx")
+    rep = report(sig, fs=FS, model="rust")
     assert rep.rhythm["label"] != "unknown"
     assert 0.0 <= rep.rhythm["confidence"] <= 1.0
     # Beat typing ran against detected R-peaks.
@@ -136,11 +131,11 @@ def test_onnx_backend_fills_rhythm_and_intervals():
     assert isinstance(rep.afib_check["agrees_with_codec"], bool)
 
 
-@pytest.mark.skipif(not _has_onnx(), reason="onnxruntime / bundled ONNX codec not available")
-def test_onnx_codec_matches_layered_encode():
-    """openecg.encode(model=OnnxCodec()) yields a valid LayeredCodec."""
-    from openecg.deploy import OnnxCodec
+@pytest.mark.skipif(not _has_rust_codec(), reason="openecg._core with the codec not built")
+def test_rust_codec_matches_layered_encode():
+    """openecg.encode(model=RustCodec()) yields a valid LayeredCodec."""
+    from openecg.deploy import RustCodec
     sig, n = _synth_sinus(n_beats=12)
-    codec = openecg.encode(sig.astype(np.float32)[:5000], fs=FS, model=OnnxCodec())
+    codec = openecg.encode(sig.astype(np.float32)[:5000], fs=FS, model=RustCodec())
     assert codec.channels.shape == (3, min(n, 5000))
     assert codec.frame.max() <= 3            # 4-class frame head (other/P/QRS/T)

@@ -15,12 +15,12 @@ V7 = Path(__file__).resolve().parents[1] / "openecg/models/codec_v7.pt"
 
 def test_avb_pr_rule_is_opt_in():
     sig, _ = _synth_sinus()                          # PR ~130 ms
-    rep = report(sig, fs=FS, model="onnx")
+    rep = report(sig, fs=FS, model="rust")
     assert rep.rhythm["label"] == "sinus"
     assert "avb_by_pr" not in rep.flags and "prolonged_pr" not in rep.flags
-    rep = report(sig, fs=FS, model="onnx", avb_pr_ms=200)
+    rep = report(sig, fs=FS, model="rust", avb_pr_ms=200)
     assert rep.rhythm["label"] == "sinus"            # 130 ms < 200 ms
-    rep = report(sig, fs=FS, model="onnx", avb_pr_ms=100)
+    rep = report(sig, fs=FS, model="rust", avb_pr_ms=100)
     assert rep.rhythm["label"] == "avb" and rep.rhythm["source"] == "pr_rule"
     assert "avb_by_pr" in rep.flags
 

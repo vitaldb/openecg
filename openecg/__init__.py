@@ -33,25 +33,25 @@ Heavier features live behind optional extras:
   * ``pip install openecg[loaders]``   — wfdb + scipy (PhysioNet readers)
   * ``pip install openecg[stage2]``    — torch + transformers + hf-hub
   * ``pip install openecg[delineate]`` — neurokit2 (full P/Q/R/S/T waves)
-  * ``pip install openecg[deploy]``    — onnxruntime (ONNX boundary detector)
+  * ``pip install openecg[deploy]``    — tflite-runtime (int8 TFLite boundary detector)
   * ``pip install openecg[all]``       — everything
 
-ONNX boundary detector (v54i) — runs without PyTorch::
+int8 TFLite boundary detector — runs without PyTorch::
 
     >>> from openecg.deploy import Inference
-    >>> det = Inference("v54i.onnx")
+    >>> det = Inference()                       # bundled boundary_int8.tflite
     >>> windows = det.predict(signal_250hz)     # list of [Boundary] per window
 
 Lower-level pieces (``pacer_center_surround_score``, the multichannel
 features, the BUT PDB / LUDB / PTB-XL / MIT-BIH loaders, etc.) live in
 their respective modules and are not re-exported here.
 """
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 from openecg.afib import afib_score, is_afib
 from openecg.dsp import rank_normalize, remove_baseline_wander
 from openecg.layered import (
-    LayeredCodec, encode, encode_stream, load_codec, load_codec_onnx,
+    LayeredCodec, encode, encode_stream, load_codec, load_codec_rust, load_codec_onnx,
 )
 from openecg.pacer import detect_pacings, is_paced_record
 from openecg.qrs import detect_qrs, measure_qrs_widths
@@ -59,7 +59,7 @@ from openecg.report import EcgReport, report
 
 __all__ = [
     "afib_score", "detect_pacings", "detect_qrs",
-    "encode", "encode_stream", "load_codec", "load_codec_onnx", "is_afib",
+    "encode", "encode_stream", "load_codec", "load_codec_rust", "load_codec_onnx", "is_afib",
     "is_paced_record", "LayeredCodec", "measure_qrs_widths",
     "rank_normalize", "remove_baseline_wander",
     "report", "EcgReport",
