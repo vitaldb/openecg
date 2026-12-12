@@ -7,6 +7,7 @@
 pub mod afib;
 pub mod dsp;
 pub mod qrs;
+pub mod sqi;
 pub mod stream;
 
 pub use afib::{afib_from_beats, afib_from_peaks, afib_score, afib_score_with, is_afib, AfibScore};

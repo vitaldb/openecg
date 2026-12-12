@@ -69,7 +69,7 @@ pub struct Widths {
 }
 
 /// Zero-phase 0.5 Hz Butterworth high-pass.
-fn highpass_05(sig: &[f64], fs: f64) -> Res<Vec<f64>> {
+pub(crate) fn highpass_05(sig: &[f64], fs: f64) -> Res<Vec<f64>> {
     let cutoff = 0.5 / (0.5 * fs);
     if cutoff >= 1.0 {
         return Ok(sig.to_vec());

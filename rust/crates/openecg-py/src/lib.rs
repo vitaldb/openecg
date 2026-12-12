@@ -102,11 +102,13 @@ fn afib_score<'py>(py: Python<'py>, signal: &Bound<'_, PyAny>, fs: f64, fast: bo
     Ok(d)
 }
 
-/// Experimental. QrsStream(fs, context_s=10, step_s=1, lookahead_s=1.5, fast=True):
-/// push(bytes|seq) -> list of (r_index, width_ms, qrs_on, qrs_off) for the beats that became
+/// Experimental. QrsStream(fs, context_s=10, step_s=1, lookahead_s=1.5, fast=True, sqi=True):
+/// push(bytes|seq) -> list of (r_index, width_ms, qrs_on, qrs_off, sqi) for the beats that became
 /// final; flush() -> the rest; reset() after a long break.
-fn beat(b: &core::Beat) -> (u64, f64, u64, u64) {
-    (b.index, b.width_ms, b.on, b.off)
+type PyBeat = (u64, f64, u64, u64, f64);
+
+fn beat(b: &core::Beat) -> PyBeat {
+    (b.index, b.width_ms, b.on, b.off, b.sqi)
 }
 
 #[pyclass(name = "QrsStream")]
@@ -115,17 +117,17 @@ struct PyQrsStream(core::QrsStream);
 #[pymethods]
 impl PyQrsStream {
     #[new]
-    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true))]
-    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool) -> PyResult<Self> {
+    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true))]
+    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool) -> PyResult<Self> {
         let qrs = core::QrsParams { fast, ..Default::default() };
-        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs };
+        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi };
         Ok(PyQrsStream(core::QrsStream::new(fs, p).map_err(err)?))
     }
-    fn push(&mut self, x: &Bound<'_, PyAny>) -> PyResult<Vec<(u64, f64, u64, u64)>> {
+    fn push(&mut self, x: &Bound<'_, PyAny>) -> PyResult<Vec<PyBeat>> {
         let x = f64s(x)?;
         Ok(self.0.push(&x).iter().map(beat).collect())
     }
-    fn flush(&mut self) -> Vec<(u64, f64, u64, u64)> {
+    fn flush(&mut self) -> Vec<PyBeat> {
         self.0.flush().iter().map(beat).collect()
     }
     fn reset(&mut self) {
@@ -140,5 +142,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(afib_score, m)?)?;
     m.add_class::<PyQrsStream>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("SQI_THRESHOLD", core::sqi::SQI_THRESHOLD)?;
     Ok(())
 }

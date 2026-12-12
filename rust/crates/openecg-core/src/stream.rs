@@ -1,4 +1,4 @@
-//! **Experimental API** (openecg-core 0.1): the interface may still change.
+//! Stable since openecg-core 0.2 (the per-beat `sqi` score is still experimental).
 //!
 //! Streaming R-peak detection: feed samples as they arrive, get each beat (R peak and QRS
 //! width) about `lookahead_s` after it happened instead of at the end of a 40 s segment.
@@ -22,7 +22,9 @@
 //! that is entirely NaN or flat yields no beat. After a long break call [`QrsStream::reset`].
 
 use crate::dsp::{check_fs, ms_to_samples, Res};
-use crate::qrs::{detect_qrs_with, measure_qrs_widths_with, QrsParams, WidthParams};
+use crate::dsp::{gradient, interp_nan};
+use crate::qrs::{detect_qrs_with, highpass_05, measure_qrs_widths_with, QrsParams, WidthParams};
+use crate::sqi::{beat_amp, beat_sqi};
 
 /// One detected beat. Sample indices count from the first sample pushed since creation or
 /// the last [`QrsStream::reset`].
@@ -35,6 +37,9 @@ pub struct Beat {
     /// QRS onset and offset
     pub on: u64,
     pub off: u64,
+    /// Signal quality in [0, 1] (experimental, see [`crate::sqi`]); below
+    /// [`crate::sqi::SQI_THRESHOLD`] the beat is likely noise. NaN if it cannot be computed.
+    pub sqi: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,11 +48,14 @@ pub struct StreamParams {
     pub step_s: f64,
     pub lookahead_s: f64,
     pub qrs: QrsParams,
+    /// Compute [`Beat::sqi`] (experimental). Costs about 0.2 ms CPU per second of ECG;
+    /// when off, `sqi` is NaN.
+    pub sqi: bool,
 }
 
 impl Default for StreamParams {
     fn default() -> Self {
-        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() } }
+        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true }
     }
 }
 
@@ -65,6 +73,8 @@ pub struct QrsStream {
     start: u64,
     pending: usize,
     last: Option<u64>,
+    /// R amplitudes of the last emitted beats (for the SQI amplitude reference)
+    amps: Vec<f64>,
 }
 
 impl QrsStream {
@@ -82,7 +92,7 @@ impl QrsStream {
             return Err("context_s must exceed step_s + lookahead_s".into());
         }
         let mindelay = ms_to_samples(p.qrs.mindelay_ms, fs);
-        Ok(QrsStream { fs, p, context, step, lookahead, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None })
+        Ok(QrsStream { fs, p, context, step, lookahead, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8) })
     }
 
     /// Append samples (NaN for gaps); returns the beats that became final.
@@ -104,7 +114,9 @@ impl QrsStream {
     }
 
     /// End of stream: emit every remaining beat, including those within the lookahead.
-    /// The stream then starts over as after [`QrsStream::reset`].
+    /// The stream then starts over as after [`QrsStream::reset`]: indices and
+    /// [`QrsStream::samples_seen`] restart at 0, so read `samples_seen()` *before* `flush()`
+    /// if you need the end of the flushed stretch (e.g. to close an AFib window).
     pub fn flush(&mut self) -> Vec<Beat> {
         let out = self.run(0);
         self.reset();
@@ -117,6 +129,7 @@ impl QrsStream {
         self.start = 0;
         self.pending = 0;
         self.last = None;
+        self.amps.clear();
     }
 
     /// Total samples pushed since creation or the last reset.
@@ -143,15 +156,32 @@ impl QrsStream {
             }
         }
         let w = measure_qrs_widths_with(win, self.fs, &new, &WidthParams::default()).unwrap_or_default();
-        new.iter()
-            .enumerate()
-            .map(|(i, &p)| Beat {
+        let hp = if self.p.sqi && !new.is_empty() { highpass_05(&interp_nan(win), self.fs).unwrap_or_default() } else { vec![] };
+        let g: Vec<f64> = gradient(&hp).iter().map(|v| v.abs()).collect();
+        let mut out = Vec::with_capacity(new.len());
+        for (i, &p) in new.iter().enumerate() {
+            let width_ms = w.ms.get(i).copied().unwrap_or(WidthParams::default().default_width_ms);
+            let (amp, sqi) = if hp.len() == win.len() {
+                let amp = beat_amp(&hp, self.fs, p);
+                (amp, beat_sqi(&hp, &g, self.fs, p, amp, &self.amps, width_ms))
+            } else {
+                (f64::NAN, f64::NAN)
+            };
+            if amp.is_finite() {
+                if self.amps.len() == 8 {
+                    self.amps.remove(0);
+                }
+                self.amps.push(amp);
+            }
+            out.push(Beat {
                 index: base + p as u64,
-                width_ms: w.ms.get(i).copied().unwrap_or(WidthParams::default().default_width_ms),
+                width_ms,
                 on: base + w.on.get(i).copied().unwrap_or(p) as u64,
                 off: base + w.off.get(i).copied().unwrap_or(p) as u64,
-            })
-            .collect()
+                sqi,
+            });
+        }
+        out
     }
 
     fn trim(&mut self) {
