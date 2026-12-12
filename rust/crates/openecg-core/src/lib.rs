@@ -13,4 +13,5 @@ pub mod stream;
 pub use afib::{afib_from_beats, afib_from_peaks, afib_score, afib_score_with, is_afib, AfibScore};
 pub use dsp::Res;
 pub use qrs::{detect_qrs, detect_qrs_opt, detect_qrs_with, measure_qrs_widths, measure_qrs_widths_with, QrsParams, WidthParams, Widths};
+pub use sqi::{CONSISTENCY_MIN, SQI_THRESHOLD, STEP_MAX};
 pub use stream::{Beat, QrsStream, StreamParams};

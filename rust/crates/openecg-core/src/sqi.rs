@@ -72,38 +72,104 @@ pub(crate) fn beat_sqi(x: &[f64], g: &[f64], fs: f64, p: usize, amp: f64, amp_hi
 }
 
 /// Power in 5–15 Hz over power in 5–40 Hz of `seg - mean`, on the rfft bins k·fs/N
-/// (numpy `rfft` bins, so it matches the Python feature). Phasor recurrence, no trig per sample.
-fn band_ratio(seg: &[f64], mean: f64, fs: f64) -> f64 {
+/// (numpy `rfft` bins, so it matches the Python feature). Each bin's power comes from the
+/// Goertzel recurrence: one multiply and two adds per sample, about 3x cheaper than
+/// rotating a phasor; equal to the DFT up to rounding.
+pub(crate) fn band_ratio(seg: &[f64], mean: f64, fs: f64) -> f64 {
+    const L: usize = 8; // bins run side by side: the recurrence is latency-bound, lanes are not
     let n = seg.len();
+    let bins: Vec<(f64, bool)> = (0..=n / 2)
+        .filter_map(|k| {
+            let f = k as f64 * fs / n as f64;
+            (5.0..=40.0).contains(&f).then(|| (2.0 * (2.0 * std::f64::consts::PI * k as f64 / n as f64).cos(), f <= 15.0))
+        })
+        .collect();
     let (mut num, mut den) = (0.0, 0.0);
-    for k in 0..=n / 2 {
-        let f = k as f64 * fs / n as f64;
-        if !(5.0..=40.0).contains(&f) {
-            continue;
+    for chunk in bins.chunks(L) {
+        let mut c2 = [0.0f64; L];
+        for (c, b) in c2.iter_mut().zip(chunk) {
+            *c = b.0;
         }
-        let w = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
-        let (c, s) = (w.cos(), w.sin());
-        let (mut pr, mut pi) = (1.0f64, 0.0f64);
-        let (mut re, mut im) = (0.0, 0.0);
-        for (j, v) in seg.iter().enumerate() {
+        let (mut s1, mut s2) = ([0.0f64; L], [0.0f64; L]);
+        for v in seg {
             let d = v - mean;
-            re += d * pr;
-            im += d * pi;
-            let t = pr * c - pi * s;
-            pi = pr * s + pi * c;
-            pr = t;
-            if j % 256 == 255 {
-                // renormalise the phasor against drift
-                let r = (pr * pr + pi * pi).sqrt();
-                pr /= r;
-                pi /= r;
+            for l in 0..L {
+                let s0 = d + c2[l] * s1[l] - s2[l];
+                s2[l] = s1[l];
+                s1[l] = s0;
             }
         }
-        let pw = re * re + im * im;
-        den += pw;
-        if f <= 15.0 {
-            num += pw;
+        for (l, b) in chunk.iter().enumerate() {
+            let pw = s1[l] * s1[l] + s2[l] * s2[l] - c2[l] * s1[l] * s2[l];
+            den += pw;
+            if b.1 {
+                num += pw;
+            }
         }
     }
     num / (den + 1e-12)
+}
+
+/// Beats whose [`consistency`] is below this, or whose [`step_ratio`] is above
+/// [`STEP_MAX`], are likely artefacts (see [`crate::Beat::is_artifact`]).
+pub const CONSISTENCY_MIN: f64 = 0.7;
+pub const STEP_MAX: f64 = 0.7;
+
+/// Largest Pearson correlation of the beat's ±100 ms high-passed waveform with that of any
+/// other R peak in `peaks` (all peaks of the current context, past and lookahead). Real
+/// beats repeat; picks in noise do not. 0 when there is no other beat.
+pub(crate) fn wave(x: &[f64], fs: f64, q: usize) -> Option<Vec<f64>> {
+    let h = (0.1 * fs) as usize;
+    if q < h || q + h + 1 > x.len() {
+        return None;
+    }
+    let w = &x[q - h..q + h + 1];
+    let m = w.iter().sum::<f64>() / w.len() as f64;
+    let v: Vec<f64> = w.iter().map(|a| a - m).collect();
+    let nrm = v.iter().map(|a| a * a).sum::<f64>().sqrt();
+    if nrm.is_finite() && nrm > 0.0 {
+        Some(v.iter().map(|a| a / nrm).collect())
+    } else {
+        None
+    }
+}
+
+/// Largest Pearson correlation of the beat's ±100 ms high-passed waveform with that of any
+/// other R peak in `peaks` (all peaks of the current context, past and lookahead) and with the
+/// remembered waveforms of earlier beats in `memory`. Real beats — ectopic ones included —
+/// repeat; picks in noise do not. 0 when there is nothing to compare with.
+pub(crate) fn consistency(x: &[f64], fs: f64, peaks: &[usize], p: usize, memory: &[Vec<f64>]) -> (f64, Option<Vec<f64>>) {
+    let Some(me) = wave(x, fs, p) else { return (0.0, None) };
+    let dot = |o: &[f64]| -> f64 { if o.len() == me.len() { me.iter().zip(o).map(|(a, b)| a * b).sum() } else { 0.0 } };
+    let mut best = 0.0f64;
+    for &q in peaks {
+        if q != p {
+            if let Some(o) = wave(x, fs, q) {
+                best = best.max(dot(&o));
+            }
+        }
+    }
+    for o in memory {
+        best = best.max(dot(o));
+    }
+    (best, Some(me))
+}
+
+/// |median(raw[p+60..p+200 ms]) − median(raw[p−200..p−60 ms])| / peak-to-peak(raw[p±60 ms]).
+/// A QRS returns to the baseline it left (small); a step edge — square wave, calibration
+/// pulse, electrode pop — does not (about 1).
+pub(crate) fn step_ratio(raw: &[f64], fs: f64, p: usize) -> f64 {
+    let n = raw.len();
+    let (q, a) = ((0.06 * fs) as usize, (0.2 * fs) as usize);
+    if p >= n {
+        return f64::NAN;
+    }
+    let pre = &raw[p.saturating_sub(a)..p.saturating_sub(q)];
+    let post = &raw[(p + q).min(n)..(p + a).min(n)];
+    if pre.is_empty() || post.is_empty() {
+        return 0.0;
+    }
+    let s = &raw[p.saturating_sub(q)..(p + q + 1).min(n)];
+    let amp = s.iter().copied().fold(f64::NEG_INFINITY, f64::max) - s.iter().copied().fold(f64::INFINITY, f64::min);
+    (median(post) - median(pre)).abs() / (amp + 1e-12)
 }

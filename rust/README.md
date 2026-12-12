@@ -113,16 +113,64 @@ electrode-motion, muscle and baseline-wander noise added at 18/12/6/0 dB. Result
 The score helps at 6–18 dB. At 0 dB and below, NSTDB electrode-motion noise looks like beats
 to these features, and the score only removes true beats. Such stretches need a
 segment-level decision (for example a learned noise classifier), not a beat filter.
-Computing the score costs about 0.2 ms CPU per second of ECG (the stream totals 0.34 ms/s,
-about 10 % of one core for 300 beds); `StreamParams { sqi: false, .. }` turns it off.
+The score and the artefact features together cost about 0.04 ms CPU per second of ECG (see the
+cost table below); `StreamParams { sqi: false, .. }` turns them off.
 
-## Noise-only input
+## Artefact flag (`Beat::is_artifact`, `consistency`, `step`)
 
-The detector has no absolute amplitude gate, so input that is only noise still yields beats.
-120 s of NSTDB noise alone gives 25–57 beats per minute, and the SQI rejects 32 % (electrode
-motion) to 82 % (baseline wander) of them. A periodic artefact such as a 1 Hz square wave yields
-one beat per edge, and every one passes the SQI. Starting fresh (after `reset()`) adds 2–3 beats
-in the first 15 s compared with a warmed-up stream; otherwise the two behave the same.
+The detector has no amplitude gate, so input without ECG still yields beats. Two unit-free
+features flag them. Both are needed, because the SQI passes periodic artefacts.
+
+- `consistency`: the largest correlation of the beat's ±100 ms high-passed waveform with any
+  other beat of the context, or with one of the last 256 remembered beats
+  (`StreamParams::memory_beats`). Only beats that pass the SQI or the consistency test are
+  remembered, so noise cannot vouch for noise. Real beats repeat, ectopic ones included.
+- `step`: the baseline shift across the beat over its amplitude. A QRS returns to baseline; a
+  square-wave edge or calibration pulse does not.
+
+`is_artifact()` is `consistency < CONSISTENCY_MIN (0.7) || step > STEP_MAX (0.7)`. Both constants are
+exported at the crate root and in Python (`openecg._core`). No long-term amplitude memory is needed,
+so a fresh stream (first call, after `reset()`) behaves the same as a warmed-up one. The first
+beat compares only with its lookahead neighbours.
+
+Beats per minute on 180 s of input without ECG:
+
+| input | all | SQI ≥ 0.67 | not artifact | both |
+|---|---|---|---|---|
+| NSTDB electrode motion (em) | 58.0 | 38.3 | 46.7 | 34.3 |
+| NSTDB muscle (ma) | 36.3 | 12.0 | 4.3 | 2.0 |
+| NSTDB baseline wander (bw) | 24.7 | 5.7 | 0 | 0 |
+| white noise | 47.0 | 0.7 | 0 | 0 |
+| square wave 1 Hz | 99.3 | 99.3 | 0 | 0 |
+| calibration pulse 1 Hz | 60.0 | 60.0 | 0 | 0 |
+| flat + tiny noise | 50.7 | 1.0 | 0 | 0 |
+
+On clean MIT-BIH (48 records) the flag marks 0.24 % of true beats, 1.7 % of PVCs (9.2 %
+without the memory). Keeping only beats with SQI ≥ 0.67 and not flagged gives Se 0.9853,
+PPV 0.9992 (all beats: 0.9891 / 0.9971).
+
+Electrode-motion noise is the case these features cannot handle: it repeats like a rhythm.
+NSTDB 118/119 use exactly that noise, which is why neither the SQI nor the flag helps there
+at ≤ 0 dB. On the same records, checking that codec_v7's frame head labels the pick as QRS
+gave PPV 0.984 at 12 dB and 0.883 at 6 dB (SQI: 0.943 / 0.761), at about 1.2 ms CPU per
+second of ECG (PyTorch). A Rust port of the codec is the next step if that is wanted. At 0 dB
+and below, only another channel helps (a pulse following the beat on PLETH/ART).
+
+CPU per second of ECG (stream, MIT-BIH at 360 Hz, best of 3 runs, CPU time):
+
+| setting | ms per s of ECG | note |
+|---|---|---|
+| context 10 s, step 1 s, quality off | 0.126 | detector only |
+| context 10 s, step 1 s (default) | 0.162 | about 5 % of one core for 300 beds |
+| context 8 s, step 1 s | 0.136 | same accuracy on MIT-BIH; NSTDB 6 dB Se 0.746 → 0.737 |
+| context 10 s, step 2 s | 0.099 | same accuracy, but beats arrive up to 1 s later |
+
+The quality features cost 0.04 ms per second of ECG. They reuse the detector's NaN-filled,
+high-passed window instead of filtering it again. The 5–40 Hz band power is computed with
+eight Goertzel recurrences run side by side, which is 4x faster than a phasor DFT and gives the
+same values up to rounding. The detector's medians use selection rather than a full sort,
+which gives the same values. Together these cut the stream cost from 0.43 to 0.16 ms per
+second, and the beats, widths and scores are the same as before.
 
 ## Re-running the evaluation
 

@@ -96,17 +96,37 @@ pub fn detect_qrs_opt(signal: &[f64], fs: f64) -> Res<Option<Vec<usize>>> {
 
 /// [`detect_qrs_opt`] with explicit parameters.
 pub fn detect_qrs_with(signal: &[f64], fs: f64, p: &QrsParams) -> Res<Option<Vec<usize>>> {
+    Ok(detect_core(signal, fs, p)?.peaks)
+}
+
+/// The detector's result together with its intermediate signals, so that the stream's
+/// quality features reuse them instead of filtering the window again.
+pub(crate) struct Detected {
+    pub peaks: Option<Vec<usize>>,
+    /// the input with NaN interpolated (empty on the earliest exits)
+    pub sig: Vec<f64>,
+    /// `sig` after the 0.5 Hz high-pass (empty on the earliest exits or with `highpass: false`)
+    pub hp: Vec<f64>,
+}
+
+pub(crate) fn detect_core(signal: &[f64], fs: f64, p: &QrsParams) -> Res<Detected> {
     check_fs(fs)?;
     if signal.is_empty() || signal.iter().all(|v| v.is_nan()) {
-        return Ok(None);
+        return Ok(Detected { peaks: None, sig: vec![], hp: vec![] });
     }
     let sig = interp_nan(signal);
     if (sig.len() as i64) < 8.max((0.05 * fs) as i64) {
-        return Ok(None);
+        return Ok(Detected { peaks: None, sig, hp: vec![] });
     }
     let proc = if p.highpass { highpass_05(&sig, fs)? } else { sig.clone() };
+    let peaks = find_beats(&sig, &proc, fs, p)?;
+    let hp = if p.highpass { proc } else { vec![] };
+    Ok(Detected { peaks, sig, hp })
+}
 
-    let absgrad: Vec<f64> = gradient(&proc).iter().map(|v| v.abs()).collect();
+fn find_beats(sig: &[f64], proc: &[f64], fs: f64, p: &QrsParams) -> Res<Option<Vec<usize>>> {
+
+    let absgrad: Vec<f64> = gradient(proc).iter().map(|v| v.abs()).collect();
     let smooth: fn(&[f64], usize) -> Vec<f64> = if p.fast { boxcar_smooth_fast } else { boxcar_smooth };
     let smoothgrad = smooth(&absgrad, ms_to_samples(p.smoothwindow_ms, fs));
     let avggrad = smooth(&smoothgrad, ms_to_samples(p.avgwindow_ms, fs));
@@ -174,7 +194,7 @@ pub fn detect_qrs_with(signal: &[f64], fs: f64, p: &QrsParams) -> Res<Option<Vec
 
     // Drop peaks whose deflection is far below the median peak deflection.
     if accepted.len() >= 3 {
-        let sig_med = median(&sig);
+        let sig_med = median(sig);
         let amp: Vec<f64> = accepted.iter().map(|&p| (sig[p] - sig_med).abs()).collect();
         let med = median(&amp);
         if med > 0.0 {

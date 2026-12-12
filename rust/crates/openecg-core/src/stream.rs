@@ -22,9 +22,9 @@
 //! that is entirely NaN or flat yields no beat. After a long break call [`QrsStream::reset`].
 
 use crate::dsp::{check_fs, ms_to_samples, Res};
-use crate::dsp::{gradient, interp_nan};
-use crate::qrs::{detect_qrs_with, highpass_05, measure_qrs_widths_with, QrsParams, WidthParams};
-use crate::sqi::{beat_amp, beat_sqi};
+use crate::dsp::gradient;
+use crate::qrs::{detect_core, highpass_05, measure_qrs_widths_with, QrsParams, WidthParams};
+use crate::sqi::{beat_amp, beat_sqi, consistency, step_ratio, CONSISTENCY_MIN, SQI_THRESHOLD};
 
 /// One detected beat. Sample indices count from the first sample pushed since creation or
 /// the last [`QrsStream::reset`].
@@ -40,6 +40,20 @@ pub struct Beat {
     /// Signal quality in [0, 1] (experimental, see [`crate::sqi`]); below
     /// [`crate::sqi::SQI_THRESHOLD`] the beat is likely noise. NaN if it cannot be computed.
     pub sqi: f64,
+    /// Largest waveform correlation with another beat of the context (past 10 s and the
+    /// lookahead); see [`crate::sqi::consistency`]. NaN when the quality features are off.
+    pub consistency: f64,
+    /// Baseline step across the beat relative to its amplitude; see [`crate::sqi::step_ratio`].
+    pub step: f64,
+}
+
+impl Beat {
+    /// The beat matches no other beat (context or remembered) or is a step edge: likely noise
+    /// or an artefact (square wave, calibration pulse). Flags 0.24 % of true beats on clean
+    /// MIT-BIH (1.7 % of PVCs). False when the quality features are off (NaN).
+    pub fn is_artifact(&self) -> bool {
+        self.consistency < crate::sqi::CONSISTENCY_MIN || self.step > crate::sqi::STEP_MAX
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,14 +62,17 @@ pub struct StreamParams {
     pub step_s: f64,
     pub lookahead_s: f64,
     pub qrs: QrsParams,
-    /// Compute [`Beat::sqi`] (experimental). Costs about 0.2 ms CPU per second of ECG;
-    /// when off, `sqi` is NaN.
+    /// Compute [`Beat::sqi`] (experimental) and the artefact features. Costs about 0.04 ms CPU
+    /// per second of ECG; when off, `sqi`, `consistency` and `step` are NaN.
     pub sqi: bool,
+    /// Waveforms of this many previously emitted beats are remembered for the
+    /// consistency feature, so that an ectopic beat matches an earlier one of its kind.
+    pub memory_beats: usize,
 }
 
 impl Default for StreamParams {
     fn default() -> Self {
-        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true }
+        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256 }
     }
 }
 
@@ -75,6 +92,8 @@ pub struct QrsStream {
     last: Option<u64>,
     /// R amplitudes of the last emitted beats (for the SQI amplitude reference)
     amps: Vec<f64>,
+    /// normalised waveforms of the last `memory_beats` emitted beats (oldest first)
+    waves: std::collections::VecDeque<Vec<f64>>,
 }
 
 impl QrsStream {
@@ -92,7 +111,7 @@ impl QrsStream {
             return Err("context_s must exceed step_s + lookahead_s".into());
         }
         let mindelay = ms_to_samples(p.qrs.mindelay_ms, fs);
-        Ok(QrsStream { fs, p, context, step, lookahead, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8) })
+        Ok(QrsStream { fs, p, context, step, lookahead, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8), waves: std::collections::VecDeque::new() })
     }
 
     /// Append samples (NaN for gaps); returns the beats that became final.
@@ -130,6 +149,7 @@ impl QrsStream {
         self.pending = 0;
         self.last = None;
         self.amps.clear();
+        self.waves.clear();
     }
 
     /// Total samples pushed since creation or the last reset.
@@ -141,13 +161,15 @@ impl QrsStream {
         let n = self.buf.len();
         let from = n.saturating_sub(self.context);
         let win = &self.buf[from..];
-        let peaks = match detect_qrs_with(win, self.fs, &self.p.qrs) {
-            Ok(Some(p)) => p,
-            _ => return vec![], // too short so far, or no QRS region
+        let det = match detect_core(win, self.fs, &self.p.qrs) {
+            Ok(d) => d,
+            Err(_) => return vec![], // too short so far
         };
+        let Some(peaks) = det.peaks else { return vec![] }; // no QRS region
         let limit = win.len().saturating_sub(hold);
         let base = self.start + from as u64;
         let mut new = vec![];
+        let all = peaks.clone();
         for p in peaks.into_iter().filter(|&p| p < limit) {
             let abs = base + p as u64;
             if self.last.is_none_or(|l| abs > l + self.mindelay as u64) {
@@ -156,16 +178,37 @@ impl QrsStream {
             }
         }
         let w = measure_qrs_widths_with(win, self.fs, &new, &WidthParams::default()).unwrap_or_default();
-        let hp = if self.p.sqi && !new.is_empty() { highpass_05(&interp_nan(win), self.fs).unwrap_or_default() } else { vec![] };
+        // the detector's own NaN-interpolated and high-passed window (no second filtering)
+        let quality = self.p.sqi && !new.is_empty();
+        let raw = if quality { det.sig } else { vec![] };
+        let hp = if quality && det.hp.len() == win.len() {
+            det.hp
+        } else if quality {
+            highpass_05(&raw, self.fs).unwrap_or_default() // detector ran without high-pass
+        } else {
+            vec![]
+        };
         let g: Vec<f64> = gradient(&hp).iter().map(|v| v.abs()).collect();
         let mut out = Vec::with_capacity(new.len());
         for (i, &p) in new.iter().enumerate() {
             let width_ms = w.ms.get(i).copied().unwrap_or(WidthParams::default().default_width_ms);
-            let (amp, sqi) = if hp.len() == win.len() {
+            let (amp, sqi, cons, step) = if hp.len() == win.len() {
                 let amp = beat_amp(&hp, self.fs, p);
-                (amp, beat_sqi(&hp, &g, self.fs, p, amp, &self.amps, width_ms))
+                let sqi = beat_sqi(&hp, &g, self.fs, p, amp, &self.amps, width_ms);
+                let (cons, w) = consistency(&hp, self.fs, &all, p, self.waves.make_contiguous());
+                // Remember the waveform only of beats that look like ECG, so that a stretch of
+                // noise cannot build up a memory of noise picks that later vouch for each other.
+                if let Some(w) = w {
+                    if self.p.memory_beats > 0 && (sqi >= SQI_THRESHOLD || cons >= CONSISTENCY_MIN) {
+                        if self.waves.len() >= self.p.memory_beats {
+                            self.waves.pop_front();
+                        }
+                        self.waves.push_back(w);
+                    }
+                }
+                (amp, sqi, cons, step_ratio(&raw, self.fs, p))
             } else {
-                (f64::NAN, f64::NAN)
+                (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
             };
             if amp.is_finite() {
                 if self.amps.len() == 8 {
@@ -179,6 +222,8 @@ impl QrsStream {
                 on: base + w.on.get(i).copied().unwrap_or(p) as u64,
                 off: base + w.off.get(i).copied().unwrap_or(p) as u64,
                 sqi,
+                consistency: cons,
+                step,
             });
         }
         out
@@ -258,6 +303,20 @@ mod tests {
     }
 
     #[test]
+    fn artefacts_are_flagged_and_ecg_is_not() {
+        let fs = 360.0;
+        let x = ecg((60.0 * fs) as usize, fs, 0..0);
+        let b = run(&x, fs, &[360]);
+        let flagged = b.iter().filter(|b| b.is_artifact()).count();
+        assert!(flagged * 50 < b.len(), "{flagged} of {} ECG beats flagged", b.len());
+        let sq: Vec<f64> = (0..(60.0 * fs) as usize).map(|i| if (i as f64 / fs).fract() < 0.5 { 1.0 } else { -1.0 }).collect();
+        let b = run(&sq, fs, &[360]);
+        assert!(!b.is_empty() && b.iter().all(|b| b.is_artifact()), "{:?}", b.iter().filter(|b| !b.is_artifact()).count());
+        let off = QrsStream::new(fs, StreamParams { sqi: false, ..Default::default() }).unwrap().push(&x);
+        assert!(off.iter().all(|b| b.sqi.is_nan() && !b.is_artifact()));
+    }
+
+    #[test]
     fn bad_parameters_are_errors() {
         assert!(QrsStream::new(f64::NAN, StreamParams::default()).is_err());
         assert!(QrsStream::new(0.5, StreamParams::default()).is_err());
@@ -269,5 +328,57 @@ mod tests {
         let _ = s.push(&[f64::INFINITY, f64::NEG_INFINITY, 1e308, -1e308]);
         let _ = s.push(&[]);
         let _ = s.flush();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod profile {
+    use super::*;
+    use crate::dsp::*;
+    use crate::qrs::{detect_qrs_with, highpass_05};
+    use crate::sqi::*;
+    use std::time::Instant;
+
+    /// cargo test --release -p openecg-core profile -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn stage_times() {
+        let fs = 500.0;
+        let x: Vec<f64> = (0..5000)
+            .map(|i| {
+                let ph = (i as f64 / fs * 1.2).fract();
+                (-((ph - 0.3) / 0.012f64).powi(2)).exp() + 0.01 * ((i * 7919 % 1000) as f64 / 1000.0 - 0.5)
+            })
+            .collect();
+        let reps = 2000;
+        let t = |label: &str, f: &mut dyn FnMut()| {
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            println!("{label:<36} {:>8.1} us", t0.elapsed().as_secs_f64() * 1e6 / reps as f64);
+        };
+        let qp = QrsParams { fast: true, ..Default::default() };
+        let pk = detect_qrs_with(&x, fs, &qp).unwrap().unwrap();
+        let hp = highpass_05(&x, fs).unwrap();
+        let g: Vec<f64> = gradient(&hp).iter().map(|v| v.abs()).collect();
+        let p = pk[pk.len() - 3];
+        let mem: Vec<Vec<f64>> = pk.iter().filter_map(|&q| wave(&hp, fs, q)).cycle().take(256).collect();
+        t("detect_qrs fast (10 s window)", &mut || { std::hint::black_box(detect_qrs_with(&x, fs, &qp).unwrap()); });
+        t("  of which: highpass filtfilt", &mut || { std::hint::black_box(highpass_05(&x, fs).unwrap()); });
+        t("measure_qrs_widths (1 beat)", &mut || { std::hint::black_box(measure_qrs_widths_with(&x, fs, &[p], &WidthParams::default()).unwrap()); });
+        t("interp_nan + highpass (SQI)", &mut || { std::hint::black_box(highpass_05(&interp_nan(&x), fs).unwrap()); });
+        t("gradient |.| (SQI)", &mut || { std::hint::black_box(gradient(&hp).iter().map(|v| v.abs()).collect::<Vec<f64>>()); });
+        t("beat_sqi (1 beat, incl. DFT)", &mut || { std::hint::black_box(beat_sqi(&hp, &g, fs, p, 1.0, &[1.0; 8], 80.0)); });
+        let seg = &hp[p - 500..p + 500];
+        t("  band_ratio (2 s, Goertzel)", &mut || { std::hint::black_box(band_ratio(seg, 0.0, fs)); });
+        t("consistency (1 beat, 256 memory)", &mut || { std::hint::black_box(consistency(&hp, fs, &pk, p, &mem)); });
+        t("step_ratio (1 beat)", &mut || { std::hint::black_box(step_ratio(&x, fs, p)); });
+        let mut s = QrsStream::new(fs, StreamParams::default()).unwrap();
+        let long: Vec<f64> = x.iter().cycle().take(5000 * 30).copied().collect();
+        let t0 = Instant::now();
+        let n = s.push(&long).len();
+        println!("stream 300 s at 500 Hz: {:.3} ms per s of ECG ({n} beats)", t0.elapsed().as_secs_f64() * 1e3 / 300.0);
     }
 }

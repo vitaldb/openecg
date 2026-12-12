@@ -7,6 +7,8 @@ Sections (each prints a table):
   3. NSTDB 118/119 at 24…−6 dB (noisy minutes only): streaming, without and with the
      per-beat SQI threshold.
   4. is_afib on the private Lydus / CODE-test bench windows (skipped when not present).
+  5. Inputs without any ECG (NSTDB noise, white noise, square wave, calibration pulse, flat):
+     beats per minute before and after the quality flags.
 
 Data: MIT-BIH via ``openecg.mitdb`` (downloads from PhysioNet); NSTDB is downloaded to
 ``~/.cache/openecg/nstdb`` (override with OPENECG_NSTDB_DIR).
@@ -87,8 +89,8 @@ def stream(sig, fs, **kw):
     for i in range(0, len(sig), step):
         out += s.push(f64b(sig[i:i + step]))
     out += s.flush()
-    a = np.asarray(out, dtype=float).reshape(-1, 5)
-    return a[:, 0].astype(np.int64), a[:, 4]
+    a = np.asarray(out, dtype=float).reshape(-1, 8)
+    return a[:, 0].astype(np.int64), a[:, 4], a[:, 7] > 0   # r, sqi, is_artifact
 
 
 def segments(sig, fs, interval=40, overlap=3):
@@ -142,7 +144,7 @@ def section1():
 
 def section2():
     print("\n## 2. MIT-BIH streaming (fast detector)")
-    res = {k: Score() for k in ("whole record", "segments 40/3 s", "stream ctx 10 s", "stream ctx 5 s")}
+    res = {k: Score() for k in ("whole record", "segments 40/3 s", "stream ctx 10 s", "stream, sqi & !artifact", "stream ctx 5 s")}
     secs = 0.0
     for rid in mitdb.all_record_ids():
         rec = mitdb.load_record(rid)
@@ -154,6 +156,7 @@ def section2():
             "whole record": lambda: np.asarray(core.detect_qrs(f64b(sig), float(fs), fast=True) or [], np.int64),
             "segments 40/3 s": lambda: segments(sig, fs),
             "stream ctx 10 s": lambda: stream(sig, fs)[0],
+            "stream, sqi & !artifact": lambda: (lambda r: r[0][(r[1] >= core.SQI_THRESHOLD) & ~r[2]])(stream(sig, fs)),
             "stream ctx 5 s": lambda: stream(sig, fs, context_s=5.0, lookahead_s=1.0)[0],
         }
         for k, fn in fns.items():
@@ -161,7 +164,7 @@ def section2():
             d = fn()
             res[k].add(gt, d, tol, time.perf_counter() - t0)
     for k, s in res.items():
-        print(f"  {k:16s} {s.row()}  ({s.t / secs * 1e3:.3f} ms CPU per s of ECG)")
+        print(f"  {k:24s} {s.row()}  ({s.t / secs * 1e3:.3f} ms CPU per s of ECG)")
 
 
 def nstdb_record(name: str) -> Path:
@@ -176,9 +179,9 @@ def nstdb_record(name: str) -> Path:
 def section3():
     import wfdb
     thr = core.SQI_THRESHOLD
-    print(f"\n## 3. NSTDB 118/119, noisy minutes only: stream ctx 10 s, all beats -> SQI >= {thr}")
+    print(f"\n## 3. NSTDB 118/119 (electrode motion), noisy minutes only: stream ctx 10 s — all beats | SQI >= {thr} | SQI and not artifact")
     for snr in SNRS:
-        a, b = Score(), Score()
+        a, b, c = Score(), Score(), Score()
         for base in ("118", "119"):
             path = nstdb_record(f"{base}e{snr}")
             r = wfdb.rdrecord(str(path))
@@ -188,12 +191,37 @@ def section3():
             noisy = (t >= 300) & (((t - 300) // 120) % 2 == 0)   # 2 min on / 2 min off after 5 min
             gt = np.array([s for s, c in zip(ann.sample, ann.symbol) if c in BEAT_SYMBOLS])
             gt = gt[noisy[gt]]
-            pk, sq = stream(sig, fs)
+            pk, sq, art = stream(sig, fs)
             inn = noisy[np.clip(pk, 0, sig.size - 1)]
             tol = int(round(TOL_MS * fs / 1000))
             a.add(gt, pk[inn], tol)
             b.add(gt, pk[inn & (sq >= thr)], tol)
-        print(f"  {snr.replace('_', '-'):>3} dB  all: {a.row()[:-12]}| SQI: {b.row()[:-12]}")
+            c.add(gt, pk[inn & (sq >= thr) & ~art], tol)
+        print(f"  {snr.replace('_', '-'):>3} dB  {a.row()[:-12]}| {b.row()[:-12]}| {c.row()[:-12]}")
+
+
+def section5():
+    import wfdb
+    fs = 360
+    print("\n## 5. Input without ECG, 180 s: beats per minute — all | SQI ok | not artifact | both")
+    t = np.arange(180 * fs) / fs
+    rng = np.random.default_rng(0)
+    inputs = {f"NSTDB {k}": wfdb.rdrecord(str(_nstdb_noise(k))).p_signal[:180 * fs, 0] for k in ("em", "ma", "bw")}
+    inputs.update({"white noise": rng.standard_normal(t.size), "square wave 1 Hz": np.sign(np.sin(2 * np.pi * t)),
+                   "calibration pulse 1 Hz": ((t % 1) < 0.2).astype(float), "flat + 1e-3 noise": 1e-3 * rng.standard_normal(t.size)})
+    for name, x in inputs.items():
+        pk, sq, art = stream(x, fs)
+        ok = sq >= core.SQI_THRESHOLD
+        print(f"  {name:24s} {len(pk) / 3:5.1f} | {ok.sum() / 3:5.1f} | {(~art).sum() / 3:5.1f} | {(ok & ~art).sum() / 3:5.1f}")
+
+
+def _nstdb_noise(name: str) -> Path:
+    NSTDB_DIR.mkdir(parents=True, exist_ok=True)
+    for ext in ("hea", "dat"):
+        f = NSTDB_DIR / f"{name}.{ext}"
+        if not f.exists():
+            urllib.request.urlretrieve(NSTDB_URL + f.name, f)
+    return NSTDB_DIR / name
 
 
 def section4():
@@ -229,7 +257,7 @@ def section4():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sections", type=int, nargs="+", default=[1, 2, 3, 4])
+    ap.add_argument("--sections", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     args = ap.parse_args()
     for s in args.sections:
-        {1: section1, 2: section2, 3: section3, 4: section4}[s]()
+        {1: section1, 2: section2, 3: section3, 4: section4, 5: section5}[s]()

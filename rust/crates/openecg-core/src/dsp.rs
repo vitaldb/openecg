@@ -137,12 +137,17 @@ pub fn median(data: &[f64]) -> f64 {
     if data.is_empty() {
         return f64::NAN;
     }
-    let s = sorted(data);
+    // O(n) selection instead of a full sort; same value as np.median.
+    let mut s = data.to_vec();
     let n = s.len();
+    let (lo, hi, _) = s.select_nth_unstable_by(n / 2, |a, b| a.total_cmp(b));
+    let _ = lo;
+    let upper = *hi;
     if n % 2 == 1 {
-        s[n / 2]
+        upper
     } else {
-        (s[n / 2 - 1] + s[n / 2]) / 2.0
+        let lower = s[..n / 2].iter().copied().fold(f64::NEG_INFINITY, |a, b| if b.total_cmp(&a).is_gt() { b } else { a });
+        (lower + upper) / 2.0
     }
 }
 
