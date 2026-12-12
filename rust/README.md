@@ -1,15 +1,16 @@
-# openecg Rust core
+# openecg core
 
-`openecg-core` holds the signal algorithms of the `openecg` Python package in Rust; one
-implementation serves the Python package (`openecg._core`, crate `openecg-py`), openvital-core,
-vrnserver and Vital Recorder.
+`openecg-core` is the ECG engine of openecg: beat detection (batch and streaming), per-beat
+signal quality and artefact flags, rule-based AFib, and the codec_v7 network for beat types,
+in Rust with no dependencies. One implementation serves openvital-core, vrnserver, Vital
+Recorder and the `openecg` package for Python (`openecg._core`, crate `openecg-py`).
 
-| Rust | Python |
+| Rust | Python binding |
 |---|---|
 | `detect_qrs`, `detect_qrs_opt`, `detect_qrs_with(&QrsParams)` | `openecg.detect_qrs` |
 | `measure_qrs_widths`, `measure_qrs_widths_with(&WidthParams)` | `openecg.measure_qrs_widths` |
 | `is_afib`, `afib_score`, `afib_score_with` | `openecg.is_afib`, `openecg.afib_score` |
-| `QrsStream` (streaming beats, SQI, artefact flag) | `openecg._core.QrsStream` |
+| `QrsStream` (streaming beats, SQI, artefact flag, codec beat types) | `openecg._core.QrsStream` |
 | `codec::Codec` (feature `codec`) | `openecg._core.codec_logits`, `codec_qrs_prob` |
 | `codec::classify_beats` (beat types, feature `codec`) | `openecg._core.codec_classify_beats` |
 
@@ -305,6 +306,44 @@ CPU on a 3.2 h operating-room record (14,153 beats, one core):
 | calls of 15 s every 10 s, beats of the middle 10 s | 5.6 (two windows per call) |
 | for comparison: `QrsStream` with SQI and codec gate | 0.27 |
 | full logits (`Codec::logits`) on 10 s windows every 6 s | 10.8 |
+
+### In the stream (`StreamParams::codec_batch_s`, since 0.7)
+
+With `codec_batch_s` > 0 (`CODEC_BATCH_S` = 4 s recommended), `QrsStream` holds its beats.
+Every 4 s it runs the network once over them, with at least 1.5 s of signal before the first
+held beat and the lookahead after the last. Every beat then has `Beat::kind` (`BEAT_*`;
+Python: the 10th tuple element, −1 when off) and `qrs_prob`, which replaces the `codec_sqi`
+gate. Detection is unchanged (same R peaks). With a 1 s left margin, the network's left edge
+rejected 1–3 % of true beats that came first in their batch; 1.5 s removes that.
+
+Kept beats (SQI ≥ 0.67 and not artefact), Se / PPV:
+
+| | gate 0.95 (no types) | batch 4 s |
+|---|---|---|
+| MIT-BIH 48, lead 0 (`validate_rust_core.py`) | 0.9848 / 0.9996 | 0.9844 / 0.9997 |
+| MIT-BIH DS2, ±150 ms | 0.9897 / 0.9998 | 0.9887 / 0.9999 |
+| INCART I09–I23, ±150 ms | 0.9575 / 0.9991 | 0.9554 / 0.9991 |
+| NSTDB noisy minutes 24 / 18 dB | 0.998 / 1.000, 0.998 / 0.999 | same |
+| NSTDB 12 dB | 0.966 / 0.980 | 0.963 / 0.986 |
+| NSTDB 6 dB | 0.726 / 0.850 | 0.732 / 0.860 |
+| NSTDB 0 dB | 0.373 / 0.521 | 0.380 / 0.518 |
+| em / ma noise only (180 s), false beats/min | 26.7 / 0.7 | 26.0 / 0.3 |
+
+Beat types of kept beats in batch 4 s mode (Se / PPV among kept beats matched to an
+annotation):
+
+| | N | V |
+|---|---|---|
+| DS2 | 0.999 / 0.952 | 0.960 / 0.961 |
+| INCART | 0.999 / 0.984 | 0.935 / 0.966 |
+
+On the 3.2 h operating-room record (one core), detection with SQI and types costs 3.4 ms per
+second of ECG (MIT-BIH: 3.6 ms); the gate alone costs 0.27 ms (0.65 ms). Beats come out later:
+
+| | median | p99 | max |
+|---|---|---|---|
+| gate | 2.0 s | 2.5 s | 3.2 s |
+| batch 4 s | 3.5 s | 5.5 s | 5.5 s |
 
 ## Re-running the evaluation
 

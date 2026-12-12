@@ -90,12 +90,14 @@ def stream(sig, fs, **kw):
     for i in range(0, len(sig), step):
         out += s.push(f64b(sig[i:i + step]))
     out += s.flush()
-    a = np.asarray(out, dtype=float).reshape(-1, 9)
+    a = np.asarray(out, dtype=float).reshape(len(out), -1) if out else np.zeros((0, 10))
     return a[:, 0].astype(np.int64), a[:, 4], a[:, 7] > 0   # r, sqi, is_artifact (incl. codec when on)
 
 
 HAS_CODEC = hasattr(core, "codec_qrs_prob")
 CODEC = dict(codec_sqi=core.CODEC_SQI) if HAS_CODEC else None
+HAS_BATCH = hasattr(core, "CODEC_BATCH_S")
+BATCH = dict(codec_batch_s=core.CODEC_BATCH_S) if HAS_BATCH else None
 
 
 def segments(sig, fs, interval=40, overlap=3):
@@ -163,6 +165,7 @@ def section2():
             "stream ctx 10 s": lambda: stream(sig, fs)[0],
             "stream, sqi & !artifact": lambda: (lambda r: r[0][(r[1] >= core.SQI_THRESHOLD) & ~r[2]])(stream(sig, fs)),
             **({"  + codec (gate 0.95)": lambda: (lambda r: r[0][(r[1] >= core.SQI_THRESHOLD) & ~r[2]])(stream(sig, fs, **CODEC))} if HAS_CODEC else {}),
+            **({"  + codec batch 4 s": lambda: (lambda r: r[0][(r[1] >= core.SQI_THRESHOLD) & ~r[2]])(stream(sig, fs, **BATCH))} if HAS_BATCH else {}),
             "stream ctx 5 s": lambda: stream(sig, fs, context_s=5.0, lookahead_s=1.0)[0],
         }
         for k, fn in fns.items():
@@ -186,9 +189,9 @@ def section3():
     import wfdb
     thr = core.SQI_THRESHOLD
     print(f"\n## 3. NSTDB 118/119 (electrode motion), noisy minutes only: stream ctx 10 s — all beats | SQI >= {thr} | SQI and not artifact"
-          + (" | + codec (gate 0.95)" if HAS_CODEC else ""))
+          + (" | + codec (gate 0.95)" if HAS_CODEC else "") + (" | + codec batch 4 s" if HAS_BATCH else ""))
     for snr in SNRS:
-        a, b, c, e = Score(), Score(), Score(), Score()
+        a, b, c, e, f = Score(), Score(), Score(), Score(), Score()
         for base in ("118", "119"):
             path = nstdb_record(f"{base}e{snr}")
             r = wfdb.rdrecord(str(path))
@@ -208,13 +211,18 @@ def section3():
                 pk2, sq2, art2 = stream(sig, fs, **CODEC)
                 inn2 = noisy[np.clip(pk2, 0, sig.size - 1)]
                 e.add(gt, pk2[inn2 & (sq2 >= thr) & ~art2], tol)
-        print(f"  {snr.replace('_', '-'):>3} dB  {a.row()[:-12]}| {b.row()[:-12]}| {c.row()[:-12]}" + (f"| {e.row()[:-12]}" if HAS_CODEC else ""))
+            if HAS_BATCH:
+                pk3, sq3, art3 = stream(sig, fs, **BATCH)
+                inn3 = noisy[np.clip(pk3, 0, sig.size - 1)]
+                f.add(gt, pk3[inn3 & (sq3 >= thr) & ~art3], tol)
+        print(f"  {snr.replace('_', '-'):>3} dB  {a.row()[:-12]}| {b.row()[:-12]}| {c.row()[:-12]}" + (f"| {e.row()[:-12]}" if HAS_CODEC else "")
+              + (f"| {f.row()[:-12]}" if HAS_BATCH else ""))
 
 
 def section5():
     import wfdb
     fs = 360
-    print("\n## 5. Input without ECG, 180 s: beats per minute — all | SQI ok | not artifact | both" + (" | + codec" if HAS_CODEC else ""))
+    print("\n## 5. Input without ECG, 180 s: beats per minute — all | SQI ok | not artifact | both" + (" | + codec" if HAS_CODEC else "") + (" | + codec batch" if HAS_BATCH else ""))
     t = np.arange(180 * fs) / fs
     rng = np.random.default_rng(0)
     inputs = {f"NSTDB {k}": wfdb.rdrecord(str(_nstdb_noise(k))).p_signal[:180 * fs, 0] for k in ("em", "ma", "bw")}
@@ -227,6 +235,9 @@ def section5():
         if HAS_CODEC:
             _, sq2, art2 = stream(x, fs, **CODEC)
             line += f" | {((sq2 >= core.SQI_THRESHOLD) & ~art2).sum() / 3:5.1f}"
+        if HAS_BATCH:
+            _, sq3, art3 = stream(x, fs, **BATCH)
+            line += f" | {((sq3 >= core.SQI_THRESHOLD) & ~art3).sum() / 3:5.1f}"
         print(line)
 
 

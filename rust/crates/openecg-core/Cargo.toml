@@ -1,10 +1,10 @@
 [package]
 name = "openecg-core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
-description = "openecg signal algorithms (QRS detection, QRS width, rule-based AFib) in Rust"
+description = "ECG beat detection (batch and streaming), signal quality, rule-based AFib and the codec_v7 beat-type network, with no dependencies"
 repository = "https://github.com/vitaldb/openecg"
 exclude = ["weights/codec_v7.oecw"]
 

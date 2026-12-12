@@ -24,7 +24,9 @@
 //! `max_delay_s` (default 4 s) after the beat and dropped beyond that, so a host keeping the
 //! last `max_delay_s + step_s` of output sees every beat. With defaults on MIT-BIH, 0.4 % of
 //! beats arrive 2.5–4 s late (95 % true beats); of those found more than 4 s late, 10 of 30 were
-//! true beats, and in noise-only input 618 of 4155 detections were.
+//! true beats, and in noise-only input 618 of 4155 detections were. With
+//! [`StreamParams::codec_batch_s`] on, beats are held for up to one more batch (4 s: median
+//! 3.5 s, at most 5.5 s after the beat on a 3.2 h operating-room record).
 //!
 //! Gaps: fill short gaps with NaN (they are interpolated, like in `detect_qrs`); a context
 //! that is entirely NaN or flat yields no beat. After a long break call [`QrsStream::reset`].
@@ -57,6 +59,11 @@ pub struct Beat {
     /// (QRS frame, or a PVC, paced or fusion beat; see [`crate::codec::Codec::qrs_prob`] and
     /// [`StreamParams::codec_sqi`]). NaN when the network did not run.
     pub qrs_prob: f64,
+    /// Beat type from the codec_v7 beat head (see [`crate::codec::BeatClass::kind`]):
+    /// `BEAT_SINUS`, `BEAT_PVC`, `BEAT_PACED`, `BEAT_FUSION` or `BEAT_UNKNOWN` of
+    /// [`crate::codec`]; `None` unless [`StreamParams::codec_batch_s`] is on.
+    /// Supraventricular beats come out as sinus.
+    pub kind: Option<u8>,
 }
 
 impl Beat {
@@ -91,11 +98,28 @@ pub struct StreamParams {
     /// (see the module documentation). Must exceed `lookahead_s + step_s`; infinite keeps them all
     /// (as before 0.5), which can mean up to `context_s - step_s` late.
     pub max_delay_s: f64,
+    /// Classify every beat with the codec_v7 network (crate feature `codec`): 0 never (default);
+    /// otherwise beats are held and, every this many seconds (rounded to whole steps), the
+    /// network runs once over the held beats with at least 1.5 s of signal before them. This
+    /// sets [`Beat::kind`] and [`Beat::qrs_prob`] for every beat, replacing the
+    /// [`StreamParams::codec_sqi`] gate. Beats then arrive up to this much later. 4 s
+    /// (`CODEC_BATCH_S`) costs about 3.5 ms CPU per second of ECG with the same Se/PPV as the
+    /// gate (see the crate README); at most 10 s.
+    pub codec_batch_s: f64,
 }
+
+/// Recommended [`StreamParams::codec_batch_s`].
+pub const CODEC_BATCH_S: f64 = 4.0;
+/// Signal the network sees before the first beat of a batch (s); after the last one it sees at
+/// least the lookahead. With 1 s the codec's left edge made it reject 1–3 % of true beats
+/// that sat first in their batch (INCART kept Se 0.943 against 0.958 for the gate); 1.5 s
+/// matches the gate to 0.003 for 10 % more CPU.
+#[cfg(feature = "codec")]
+const BATCH_MARGIN_S: f64 = 1.5;
 
 impl Default for StreamParams {
     fn default() -> Self {
-        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256, codec_sqi: 0.0, max_delay_s: 4.0 }
+        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256, codec_sqi: 0.0, max_delay_s: 4.0, codec_batch_s: 0.0 }
     }
 }
 
@@ -119,6 +143,12 @@ pub struct QrsStream {
     amps: Vec<f64>,
     /// normalised waveforms of the last `memory_beats` emitted beats (oldest first)
     waves: std::collections::VecDeque<Vec<f64>>,
+    /// codec batch: steps per batch (0 = off), steps since the last batch, beats held
+    batch_steps: usize,
+    steps: usize,
+    held: Vec<Beat>,
+    /// samples kept in `buf` (at least `context`; more when batching)
+    keep: usize,
 }
 
 impl QrsStream {
@@ -150,8 +180,28 @@ impl QrsStream {
         if p.codec_sqi > 0.0 {
             crate::codec::Codec::v7()?;
         }
+        if !(0.0..=10.0).contains(&p.codec_batch_s) {
+            return Err(format!("codec_batch_s must be in [0, 10] s; got {}", p.codec_batch_s));
+        }
+        #[cfg(not(feature = "codec"))]
+        if p.codec_batch_s > 0.0 {
+            return Err("codec_batch_s > 0 needs openecg-core built with the `codec` feature".into());
+        }
+        let batch_steps = if p.codec_batch_s > 0.0 { ((p.codec_batch_s * fs / step as f64).round() as usize).max(1) } else { 0 };
+        #[cfg_attr(not(feature = "codec"), allow(unused_mut))]
+        let mut keep = context;
+        #[cfg(feature = "codec")]
+        if batch_steps > 0 {
+            crate::codec::Codec::v7()?;
+            // a held beat is at most one batch plus its own delay old, and needs the margin before it
+            let delay = max_delay.min(context);
+            keep = keep.max(batch_steps * step + delay + step + secs(BATCH_MARGIN_S, "margin")?);
+        }
         let mindelay = ms_to_samples(p.qrs.mindelay_ms, fs);
-        Ok(QrsStream { fs, p, context, step, lookahead, max_delay, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8), waves: std::collections::VecDeque::new() })
+        Ok(QrsStream {
+            fs, p, context, step, lookahead, max_delay, mindelay, buf: Vec::with_capacity(keep + step), start: 0, pending: 0, last: None,
+            amps: Vec::with_capacity(8), waves: std::collections::VecDeque::new(), batch_steps, steps: 0, held: vec![], keep,
+        })
     }
 
     /// Append samples (NaN for gaps); returns the beats that became final.
@@ -165,7 +215,17 @@ impl QrsStream {
             rest = &rest[take..];
             if self.pending >= self.step {
                 self.pending = 0;
-                out.extend(self.run(self.lookahead));
+                let new = self.run(self.lookahead);
+                if self.batch_steps == 0 {
+                    out.extend(new);
+                } else {
+                    self.held.extend(new);
+                    self.steps += 1;
+                    if self.steps >= self.batch_steps {
+                        self.steps = 0;
+                        out.extend(self.classify_held());
+                    }
+                }
                 self.trim();
             }
         }
@@ -177,7 +237,11 @@ impl QrsStream {
     /// [`QrsStream::samples_seen`] restart at 0, so read `samples_seen()` *before* `flush()`
     /// if you need the end of the flushed stretch (e.g. to close an AFib window).
     pub fn flush(&mut self) -> Vec<Beat> {
-        let out = self.run(0);
+        let mut out = self.run(0);
+        if self.batch_steps > 0 {
+            self.held.append(&mut out);
+            out = self.classify_held();
+        }
         self.reset();
         out
     }
@@ -190,6 +254,8 @@ impl QrsStream {
         self.last = None;
         self.amps.clear();
         self.waves.clear();
+        self.steps = 0;
+        self.held.clear();
     }
 
     /// Total samples pushed since creation or the last reset.
@@ -266,10 +332,11 @@ impl QrsStream {
                 consistency: cons,
                 step,
                 qrs_prob: f64::NAN,
+                kind: None,
             });
         }
         #[cfg(feature = "codec")]
-        if self.p.codec_sqi > 0.0 && out.iter().any(|b| b.sqi.is_nan() || b.sqi < self.p.codec_sqi) {
+        if self.batch_steps == 0 && self.p.codec_sqi > 0.0 && out.iter().any(|b| b.sqi.is_nan() || b.sqi < self.p.codec_sqi) {
             let at: Vec<usize> = new.clone();
             for (b, q) in out.iter_mut().zip(codec_qrs(&raw, self.fs, &at)) {
                 b.qrs_prob = q;
@@ -278,9 +345,31 @@ impl QrsStream {
         out
     }
 
+    /// Run the codec over the held beats; returns them with `kind` and `qrs_prob` set.
+    fn classify_held(&mut self) -> Vec<Beat> {
+        #[cfg_attr(not(feature = "codec"), allow(unused_mut))]
+        let mut held = std::mem::take(&mut self.held);
+        #[cfg(feature = "codec")]
+        if let Some(first) = held.first().map(|b| b.index) {
+            let margin = ((BATCH_MARGIN_S * self.fs).round() as u64).max(1);
+            let from = first.saturating_sub(margin).max(self.start);
+            let s = (from - self.start) as usize;
+            let at: Vec<usize> = held.iter().map(|b| b.index.saturating_sub(from) as usize).collect();
+            if let Ok(r) = crate::codec::classify_beats(&self.buf[s.min(self.buf.len())..], self.fs, &at, BATCH_MARGIN_S) {
+                for (b, c) in held.iter_mut().zip(r) {
+                    if b.index >= from {
+                        b.qrs_prob = c.qrs_prob;
+                        b.kind = c.kind().and_then(|k| u8::try_from(k).ok());
+                    }
+                }
+            }
+        }
+        held
+    }
+
     fn trim(&mut self) {
-        if self.buf.len() > self.context {
-            let drop = self.buf.len() - self.context;
+        if self.buf.len() > self.keep {
+            let drop = self.buf.len() - self.keep;
             self.buf.drain(..drop);
             self.start += drop as u64;
         }
@@ -420,6 +509,41 @@ mod tests {
         assert!(s.push(&x).iter().all(|b| b.qrs_prob.is_nan() || b.sqi.is_nan() || b.sqi < 1e-9));
     }
 
+    /// Batched codec: the same beats as without it, each typed and checked, independent of
+    /// how the input is cut, at most one batch later.
+    #[cfg(feature = "codec")]
+    #[test]
+    fn codec_batch_types_every_beat() {
+        let fs = 360.0;
+        let x = ecg((40.0 * fs) as usize, fs, 0..0);
+        let collect = |p: StreamParams, chunk: usize| -> (Vec<Beat>, u64) {
+            let mut s = QrsStream::new(fs, p).unwrap();
+            let (mut out, mut worst, mut seen) = (vec![], 0u64, 0u64);
+            for c in x.chunks(chunk) {
+                seen += c.len() as u64;
+                let b = s.push(c);
+                worst = b.iter().map(|b| seen - b.index).max().unwrap_or(0).max(worst);
+                out.extend(b);
+            }
+            out.extend(s.flush());
+            (out, worst)
+        };
+        let (plain, plain_delay) = collect(StreamParams::default(), 100);
+        let p = StreamParams { codec_batch_s: CODEC_BATCH_S, ..Default::default() };
+        let (typed, delay) = collect(p, 100);
+        assert_eq!(plain.iter().map(|b| b.index).collect::<Vec<_>>(), typed.iter().map(|b| b.index).collect::<Vec<_>>());
+        assert!(plain.iter().all(|b| b.kind.is_none()));
+        assert!(typed.iter().all(|b| b.kind.is_some() && b.qrs_prob.is_finite()));
+        let sinus = typed.iter().filter(|b| b.kind == Some(crate::codec::BEAT_SINUS as u8)).count();
+        assert!(sinus * 10 > typed.len() * 9, "{sinus} of {} sinus", typed.len());
+        assert!(delay <= plain_delay + (CODEC_BATCH_S * fs) as u64, "{delay} vs {plain_delay}");
+        let (other, _) = collect(p, 997);
+        assert_eq!(typed, other);
+        assert!(QrsStream::new(fs, StreamParams { codec_batch_s: 10.5, ..Default::default() }).is_err());
+        assert!(QrsStream::new(fs, StreamParams { codec_batch_s: f64::NAN, ..Default::default() }).is_err());
+        assert!(QrsStream::new(fs, StreamParams { codec_batch_s: -1.0, ..Default::default() }).is_err());
+    }
+
     /// Every beat leaves the stream at most `max_delay_s` after it happened, also after a
     /// burst of large artefacts followed by small noise (the case that produced late finds).
     #[test]
@@ -460,6 +584,8 @@ mod tests {
         assert!(QrsStream::new(360.0, StreamParams { max_delay_s: f64::INFINITY, ..Default::default() }).is_ok());
         #[cfg(not(feature = "codec"))]
         assert!(QrsStream::new(360.0, StreamParams { codec_sqi: 0.95, ..Default::default() }).is_err());
+        #[cfg(not(feature = "codec"))]
+        assert!(QrsStream::new(360.0, StreamParams { codec_batch_s: 4.0, ..Default::default() }).is_err());
         assert!(QrsStream::new(f64::NAN, StreamParams::default()).is_err());
         assert!(QrsStream::new(0.5, StreamParams::default()).is_err());
         let p = StreamParams { context_s: 2.0, ..Default::default() };

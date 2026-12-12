@@ -39,3 +39,22 @@ def test_order_and_margin():
     assert np.array_equal(b1, b2[::-1])
     with pytest.raises(ValueError):
         _call(x, fs, at, margin_s=-1.0)
+
+
+def test_stream_batch_types_every_beat():
+    fs = 360
+    x = _ecg(40, fs)
+    rows = []
+    for p in (dict(), dict(codec_batch_s=core.CODEC_BATCH_S)):
+        s = core.QrsStream(float(fs), **p)
+        out = []
+        for i in range(0, x.size, fs):
+            out += s.push(np.ascontiguousarray(x[i:i + fs], "<f8").tobytes())
+        out += s.flush()
+        rows.append(out)
+    plain, typed = rows
+    assert [r[0] for r in plain] == [r[0] for r in typed]
+    assert all(r[9] == -1 for r in plain)
+    assert all(r[9] in (1, 2, 3, 4, 5) and np.isfinite(r[8]) for r in typed)
+    with pytest.raises(ValueError):
+        core.QrsStream(float(fs), codec_batch_s=11.0)

@@ -103,13 +103,14 @@ fn afib_score<'py>(py: Python<'py>, signal: &Bound<'_, PyAny>, fs: f64, fast: bo
 }
 
 /// QrsStream(fs, context_s=10, step_s=1, lookahead_s=1.5, fast=True, sqi=True,
-/// memory_beats=256, codec_sqi=0, max_delay_s=4): push(bytes|seq) -> list of (r_index, width_ms, qrs_on,
-/// qrs_off, sqi, consistency, step, is_artifact, qrs_prob) for the beats that became final;
+/// memory_beats=256, codec_sqi=0, max_delay_s=4, codec_batch_s=0): push(bytes|seq) -> list of (r_index, width_ms, qrs_on,
+/// qrs_off, sqi, consistency, step, is_artifact, qrs_prob, kind) for the beats that became final
+/// (kind: codec beat type 1 sinus, 2 PVC, 3 paced, 4 fusion, 5 unknown with codec_batch_s > 0, else -1);
 /// flush() -> the rest; reset() after a long break.
-type PyBeat = (u64, f64, u64, u64, f64, f64, f64, bool, f64);
+type PyBeat = (u64, f64, u64, u64, f64, f64, f64, bool, f64, i32);
 
 fn beat(b: &core::Beat) -> PyBeat {
-    (b.index, b.width_ms, b.on, b.off, b.sqi, b.consistency, b.step, b.is_artifact(), b.qrs_prob)
+    (b.index, b.width_ms, b.on, b.off, b.sqi, b.consistency, b.step, b.is_artifact(), b.qrs_prob, b.kind.map_or(-1, i32::from))
 }
 
 #[pyclass(name = "QrsStream")]
@@ -118,11 +119,11 @@ struct PyQrsStream(core::QrsStream);
 #[pymethods]
 impl PyQrsStream {
     #[new]
-    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true, memory_beats=256, codec_sqi=0.0, max_delay_s=4.0))]
+    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true, memory_beats=256, codec_sqi=0.0, max_delay_s=4.0, codec_batch_s=0.0))]
     #[allow(clippy::too_many_arguments)]
-    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool, memory_beats: usize, codec_sqi: f64, max_delay_s: f64) -> PyResult<Self> {
+    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool, memory_beats: usize, codec_sqi: f64, max_delay_s: f64, codec_batch_s: f64) -> PyResult<Self> {
         let qrs = core::QrsParams { fast, ..Default::default() };
-        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi, memory_beats, codec_sqi, max_delay_s };
+        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi, memory_beats, codec_sqi, max_delay_s, codec_batch_s };
         Ok(PyQrsStream(core::QrsStream::new(fs, p).map_err(err)?))
     }
     fn push(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<PyBeat>> {
@@ -200,5 +201,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("STEP_MAX", core::sqi::STEP_MAX)?;
     m.add("QRS_PROB_MIN", core::sqi::QRS_PROB_MIN)?;
     m.add("CODEC_SQI", core::sqi::CODEC_SQI)?;
+    m.add("CODEC_BATCH_S", core::CODEC_BATCH_S)?;
     Ok(())
 }
