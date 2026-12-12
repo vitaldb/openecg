@@ -68,7 +68,22 @@ state per bed. A `Beat` carries the R peak, the QRS width (ms) and the onset/off
 Every `step_s` (1 s) it re-runs the `fast` detector on the last `context_s` (10 s) and emits the
 peaks older than `lookahead_s` (1.5 s) that follow the last emitted beat. Beats therefore come
 out 1.5–2.5 s after they happen, not at the end of a 40 s segment, and segment overlaps are not
-computed twice. The detector runs at every multiple of the step in the total sample count,
+computed twice. A peak the detector first finds in a later run comes out later. That happens
+when large artefacts leave the context and the thresholds drop. `max_delay_s` (4 s, since
+0.5) drops peaks found later than that: a host that keeps the last `max_delay_s + step_s`
+(5 s) of output sees every beat. Before 0.5, late finds came up to `context_s` late (9 s).
+Delay at which beats came out with the defaults (MIT-BIH 48 records; NSTDB 118/119 at
+24 to −6 dB; em, ma and bw noise records with no ECG):
+
+| delay | MIT-BIH true / false | NSTDB true / false | noise only (all false) |
+|---|---|---|---|
+| ≤ 2.5 s | 107,758 / 277 | 22,956 / 3,136 | 3,365 |
+| 2.5–3 s | 344 / 8 | 95 / 45 | 83 |
+| 3–4 s | 65 / 4 | 31 / 16 | 89 |
+| 4–9 s (dropped since 0.5) | 10 / 20 | 8 / 2 | 618 |
+
+On a 3.2 h operating-room record the dropped late finds were 542 beats, all with SQI < 0.67,
+from the last 9 minutes after the leads came off. The detector runs at every multiple of the step in the total sample count,
 so the output does not depend on how the input is cut into frames (tested at 62.5–1000 Hz).
 Seconds become samples as `max(1, round(s · fs))`, halves away from zero (62.5 Hz: step 63,
 lookahead 94, context 625 samples). Fill short gaps with NaN; after a long break call `reset()`.
@@ -82,8 +97,8 @@ MIT-BIH, 48 records (86,640 s of ECG), `fast` detector:
 | whole record at once | 0.9823 | 0.9982 | 0.9902 | 0.02 ms |
 | 40 s segments, 3 s overlap, every beat kept (openvital today: overlap beats twice) | 0.9861 | 0.9269 | 0.9556 | 0.014 ms |
 | same, duplicates within 300 ms removed | 0.9861 | 0.9972 | 0.9916 | 0.014 ms |
-| stream, context 10 s, lookahead 1.5 s | 0.9891 | 0.9971 | 0.9931 | 0.13 ms (0.33 ms with SQI) |
-| stream, context 5 s, lookahead 1 s | 0.9917 | 0.9961 | 0.9939 | 0.07 ms (0.24 ms with SQI) |
+| stream, context 10 s, lookahead 1.5 s | 0.9890 | 0.9973 | 0.9931 | 0.13 ms (0.33 ms with SQI) |
+| stream, context 5 s, lookahead 1 s | 0.9916 | 0.9966 | 0.9941 | 0.07 ms (0.24 ms with SQI) |
 
 Streamed widths equal the widths measured on the whole record for the same peaks
 (108,608 beats; all but a few identical, max difference 16 ms). The local context helps sensitivity, because the region-length and amplitude gates adapt to
@@ -105,7 +120,7 @@ electrode-motion, muscle and baseline-wander noise added at 18/12/6/0 dB. Result
 
 | data | Se | PPV |
 |---|---|---|
-| MIT-BIH, 48 full records, clean | 0.9891 → 0.9869 | 0.9971 → 0.9986 |
+| MIT-BIH, 48 full records, clean | 0.9890 → 0.9869 | 0.9973 → 0.9986 |
 | NSTDB 118/119, 18 dB (noisy minutes) | 0.999 → 0.999 | 0.990 → 0.998 |
 | NSTDB 12 dB | 0.975 → 0.974 | 0.900 → 0.943 |
 | NSTDB 6 dB | 0.802 → 0.788 | 0.718 → 0.761 |
@@ -140,16 +155,16 @@ Beats per minute on 180 s of input without ECG:
 | input | all | SQI ≥ 0.67 | not artifact | both |
 |---|---|---|---|---|
 | NSTDB electrode motion (em) | 58.0 | 38.3 | 46.7 | 34.3 |
-| NSTDB muscle (ma) | 36.3 | 12.0 | 4.3 | 2.0 |
-| NSTDB baseline wander (bw) | 24.7 | 5.7 | 0 | 0 |
-| white noise | 47.0 | 0.7 | 0 | 0 |
+| NSTDB muscle (ma) | 35.0 | 11.3 | 3.7 | 1.3 |
+| NSTDB baseline wander (bw) | 15.7 | 3.3 | 0 | 0 |
+| white noise | 2.0 | 0 | 0 | 0 |
 | square wave 1 Hz | 99.3 | 99.3 | 0 | 0 |
 | calibration pulse 1 Hz | 60.0 | 60.0 | 0 | 0 |
-| flat + tiny noise | 50.7 | 1.0 | 0 | 0 |
+| flat + tiny noise | 1.3 | 0 | 0 | 0 |
 
 On clean MIT-BIH (48 records) the flag marks 0.24 % of true beats, 1.7 % of PVCs (9.2 %
-without the memory). Keeping only beats with SQI ≥ 0.67 and not flagged gives Se 0.9853,
-PPV 0.9992 (all beats: 0.9891 / 0.9971).
+without the memory). Keeping only beats with SQI ≥ 0.67 and not flagged gives Se 0.9852,
+PPV 0.9992 (all beats: 0.9890 / 0.9973).
 
 Electrode-motion noise is the case these features cannot handle: it repeats like a rhythm.
 NSTDB 118/119 use exactly that noise, which is why neither the SQI nor the flag helps there
@@ -216,7 +231,7 @@ Keeping beats with SQI ≥ 0.67 and not flagged (gate 0.95: the shipped int8 net
 
 | | without codec | codec, gate 0.95 | codec, every step |
 |---|---|---|---|
-| MIT-BIH Se / PPV | 0.9853 / 0.9992 | 0.9849 / 0.9996 | 0.9844 / 0.9997 |
+| MIT-BIH Se / PPV | 0.9852 / 0.9992 | 0.9848 / 0.9996 | 0.9844 / 0.9997 |
 | NSTDB 12 dB Se / PPV | 0.966 / 0.945 | 0.966 / 0.980 | 0.964 / 0.986 |
 | NSTDB 6 dB Se / PPV | 0.746 / 0.761 | 0.726 / 0.850 | 0.719 / 0.873 |
 | NSTDB 0 dB Se / PPV | 0.410 / 0.478 | 0.373 / 0.521 | 0.367 / 0.540 |

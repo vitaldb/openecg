@@ -18,6 +18,14 @@
 //! and 1000 Hz all defaults are whole numbers of samples. Any fs in [1, 100000] Hz works as
 //! long as `lookahead + step < context` in samples.
 //!
+//! Delay: a beat is emitted between `lookahead_s` and `lookahead_s + step_s` after it happened,
+//! unless the detector first finds it in a later run (after a stretch without beats, thresholds
+//! change as large artefacts leave the context). Such late finds are emitted up to
+//! `max_delay_s` (default 4 s) after the beat and dropped beyond that, so a host keeping the
+//! last `max_delay_s + step_s` of output sees every beat. With defaults on MIT-BIH, 0.4 % of
+//! beats arrive 2.5–4 s late (95 % true beats); of those found more than 4 s late, 10 of 30 were
+//! true beats, and in noise-only input 618 of 4155 detections were.
+//!
 //! Gaps: fill short gaps with NaN (they are interpolated, like in `detect_qrs`); a context
 //! that is entirely NaN or flat yields no beat. After a long break call [`QrsStream::reset`].
 
@@ -79,11 +87,15 @@ pub struct StreamParams {
     /// [`crate::sqi::CODEC_SQI`] (0.95) recommended. One run covers the last 5 s and costs
     /// about 12 ms CPU; with the gate it runs in 5 % of the steps of clean ECG.
     pub codec_sqi: f64,
+    /// Beats first found more than this many seconds after they happened are dropped
+    /// (see the module documentation). Must exceed `lookahead_s + step_s`; infinite keeps them all
+    /// (as before 0.5), which can mean up to `context_s - step_s` late.
+    pub max_delay_s: f64,
 }
 
 impl Default for StreamParams {
     fn default() -> Self {
-        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256, codec_sqi: 0.0 }
+        StreamParams { context_s: 10.0, step_s: 1.0, lookahead_s: 1.5, qrs: QrsParams { fast: true, ..Default::default() }, sqi: true, memory_beats: 256, codec_sqi: 0.0, max_delay_s: 4.0 }
     }
 }
 
@@ -95,6 +107,8 @@ pub struct QrsStream {
     context: usize,
     step: usize,
     lookahead: usize,
+    /// in samples; usize::MAX when unbounded
+    max_delay: usize,
     mindelay: usize,
     buf: Vec<f64>,
     /// absolute sample index of buf[0]
@@ -121,6 +135,10 @@ impl QrsStream {
         if lookahead + step >= context {
             return Err("context_s must exceed step_s + lookahead_s".into());
         }
+        let max_delay = if p.max_delay_s == f64::INFINITY { usize::MAX } else { secs(p.max_delay_s, "max_delay_s")? };
+        if max_delay <= lookahead + step {
+            return Err("max_delay_s must exceed lookahead_s + step_s".into());
+        }
         if p.codec_sqi.is_nan() || p.codec_sqi < 0.0 {
             return Err(format!("codec_sqi must be >= 0; got {}", p.codec_sqi));
         }
@@ -133,7 +151,7 @@ impl QrsStream {
             crate::codec::Codec::v7()?;
         }
         let mindelay = ms_to_samples(p.qrs.mindelay_ms, fs);
-        Ok(QrsStream { fs, p, context, step, lookahead, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8), waves: std::collections::VecDeque::new() })
+        Ok(QrsStream { fs, p, context, step, lookahead, max_delay, mindelay, buf: Vec::with_capacity(context + step), start: 0, pending: 0, last: None, amps: Vec::with_capacity(8), waves: std::collections::VecDeque::new() })
     }
 
     /// Append samples (NaN for gaps); returns the beats that became final.
@@ -189,10 +207,11 @@ impl QrsStream {
         };
         let Some(peaks) = det.peaks else { return vec![] }; // no QRS region
         let limit = win.len().saturating_sub(hold);
+        let oldest = win.len().saturating_sub(self.max_delay);
         let base = self.start + from as u64;
         let mut new = vec![];
         let all = peaks.clone();
-        for p in peaks.into_iter().filter(|&p| p < limit) {
+        for p in peaks.into_iter().filter(|&p| p < limit && p >= oldest) {
             let abs = base + p as u64;
             if self.last.is_none_or(|l| abs > l + self.mindelay as u64) {
                 new.push(p);
@@ -401,10 +420,44 @@ mod tests {
         assert!(s.push(&x).iter().all(|b| b.qrs_prob.is_nan() || b.sqi.is_nan() || b.sqi < 1e-9));
     }
 
+    /// Every beat leaves the stream at most `max_delay_s` after it happened, also after a
+    /// burst of large artefacts followed by small noise (the case that produced late finds).
+    #[test]
+    fn delay_is_bounded() {
+        let fs = 250.0;
+        let base = ecg(fs as usize * 120, fs, 0..0);
+        let x: Vec<f64> = base
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let t = i as f64 / fs;
+                let spike = if (40.0..42.0).contains(&t) && i % 50 == 0 { 20.0 } else { 0.0 };
+                if t < 40.0 { v } else { 0.05 * (v * 997.0).sin() + spike }
+            })
+            .collect();
+        let late = |max_delay_s: f64| -> u64 {
+            let p = StreamParams { max_delay_s, ..Default::default() };
+            let mut s = QrsStream::new(fs, p).unwrap();
+            let mut worst = 0;
+            for (k, c) in x.chunks(100).enumerate() {
+                let seen = (k * 100 + c.len()) as u64;
+                worst = s.push(c).iter().map(|b| seen - b.index).max().unwrap_or(0).max(worst);
+            }
+            worst
+        };
+        eprintln!("worst delay unbounded: {} samples", late(f64::INFINITY));
+        for max_delay_s in [3.0, 4.0, 6.0] {
+            assert!(late(max_delay_s) <= (max_delay_s * fs) as u64);
+        }
+    }
+
     #[test]
     fn bad_parameters_are_errors() {
         assert!(QrsStream::new(360.0, StreamParams { codec_sqi: f64::NAN, ..Default::default() }).is_err());
         assert!(QrsStream::new(360.0, StreamParams { codec_sqi: -1.0, ..Default::default() }).is_err());
+        assert!(QrsStream::new(360.0, StreamParams { max_delay_s: 2.5, ..Default::default() }).is_err());
+        assert!(QrsStream::new(360.0, StreamParams { max_delay_s: f64::NAN, ..Default::default() }).is_err());
+        assert!(QrsStream::new(360.0, StreamParams { max_delay_s: f64::INFINITY, ..Default::default() }).is_ok());
         #[cfg(not(feature = "codec"))]
         assert!(QrsStream::new(360.0, StreamParams { codec_sqi: 0.95, ..Default::default() }).is_err());
         assert!(QrsStream::new(f64::NAN, StreamParams::default()).is_err());

@@ -103,7 +103,7 @@ fn afib_score<'py>(py: Python<'py>, signal: &Bound<'_, PyAny>, fs: f64, fast: bo
 }
 
 /// QrsStream(fs, context_s=10, step_s=1, lookahead_s=1.5, fast=True, sqi=True,
-/// memory_beats=256, codec_sqi=0): push(bytes|seq) -> list of (r_index, width_ms, qrs_on,
+/// memory_beats=256, codec_sqi=0, max_delay_s=4): push(bytes|seq) -> list of (r_index, width_ms, qrs_on,
 /// qrs_off, sqi, consistency, step, is_artifact, qrs_prob) for the beats that became final;
 /// flush() -> the rest; reset() after a long break.
 type PyBeat = (u64, f64, u64, u64, f64, f64, f64, bool, f64);
@@ -118,11 +118,11 @@ struct PyQrsStream(core::QrsStream);
 #[pymethods]
 impl PyQrsStream {
     #[new]
-    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true, memory_beats=256, codec_sqi=0.0))]
+    #[pyo3(signature = (fs, context_s=10.0, step_s=1.0, lookahead_s=1.5, fast=true, sqi=true, memory_beats=256, codec_sqi=0.0, max_delay_s=4.0))]
     #[allow(clippy::too_many_arguments)]
-    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool, memory_beats: usize, codec_sqi: f64) -> PyResult<Self> {
+    fn new(fs: f64, context_s: f64, step_s: f64, lookahead_s: f64, fast: bool, sqi: bool, memory_beats: usize, codec_sqi: f64, max_delay_s: f64) -> PyResult<Self> {
         let qrs = core::QrsParams { fast, ..Default::default() };
-        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi, memory_beats, codec_sqi };
+        let p = core::StreamParams { context_s, step_s, lookahead_s, qrs, sqi, memory_beats, codec_sqi, max_delay_s };
         Ok(PyQrsStream(core::QrsStream::new(fs, p).map_err(err)?))
     }
     fn push(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<PyBeat>> {
