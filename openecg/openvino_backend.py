@@ -66,15 +66,31 @@ def _import_openvino():
     return ov
 
 
+#: The one ``ov.Core`` of this process (see :func:`_core`).
+_CORE = None
+
+
+def _core():
+    """The process-wide ``ov.Core()``, created on first use and reused.
+
+    With OpenVINO 2026.4.1 / 2026.5.1, creating a second ``Core`` and listing
+    its devices can crash inside the NPU plugin (``zeInitDrivers`` in
+    ``libze_loader.so.1``) on hosts that have the Level Zero loader but no
+    Intel GPU / NPU. Sharing one ``Core`` avoids the second creation.
+    """
+    global _CORE
+    if _CORE is None:
+        _CORE = _import_openvino().Core()
+    return _CORE
+
+
 def available_devices() -> list[str]:
-    ov = _import_openvino()
-    return list(ov.Core().available_devices)
+    return list(_core().available_devices)
 
 
 def device_full_names() -> dict[str, str]:
     """``{device: FULL_DEVICE_NAME}`` for every available OpenVINO device."""
-    ov = _import_openvino()
-    core = ov.Core()
+    core = _core()
     out = {}
     for d in core.available_devices:
         try:
@@ -151,8 +167,7 @@ def fetch_v56c_fp32_onnx(dest: str | Path | None = None, *, url: str = V56C_ONNX
 
 
 def _compile(model_path: str | Path, device: str, config: dict | None = None):
-    ov = _import_openvino()
-    core = ov.Core()
+    core = _core()
     device = device.upper()
     virtual = device.split(":", 1)[0] in ("AUTO", "HETERO", "MULTI", "BATCH")
     if not virtual and device not in core.available_devices:

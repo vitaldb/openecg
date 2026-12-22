@@ -42,8 +42,9 @@ fetch_v56c_fp32_onnx()
 
 `scripts/verify_openvino_boundary.py` is the OpenVINO counterpart of
 `scripts/export_boundary_onnx.py --verify`: same windows (first 64 LUDB windows, 500 →
-250 Hz by `[::2]`, rank-normalized), same tolerance (`max |Δ| < 1e-4` on both heads, 100 %
-frame-argmax agreement), with ONNX Runtime CPU on the same ONNX as the reference. It also
+250 Hz by `[::2]`, rank-normalized) and the same pass criteria (`max |Δ| < 1e-4` on
+`cls_logits`, 100 % frame-argmax agreement), except that `reg_offsets` uses
+`max |Δ| < 5e-4`. ONNX Runtime CPU on the same ONNX is the reference. It also
 decodes boundaries from both outputs (`post_process_frames` → `extract_boundaries` →
 `apply_reg_to_boundaries`) and reports how many windows give identical boundaries.
 
@@ -52,7 +53,8 @@ python -m scripts.verify_openvino_boundary --ludb-val --device CPU
 python -m scripts.verify_openvino_boundary --verify data/physionet/ludb_cache/<record>.npz --device GPU
 ```
 
-`--tol` / `--min-agree` relax the gate for devices that do not compute in f32 (`NPU`; see
+`--tol` (`cls_logits`), `--reg-tol` (`reg_offsets`) and `--min-agree` relax the gate for devices
+that do not compute in f32 (`NPU`; see
 the results below for the size of the f16 differences).
 
 ## Compile step (applied automatically)
@@ -123,7 +125,7 @@ f32, `NPU` device default).
 `scripts/verify_openvino_boundary.py --ludb-val`: 64 LUDB val windows, reference ONNX
 Runtime CPU on the same `v56c_fp32.onnx`.
 
-| Device | max \|Δ\| `cls_logits` | max \|Δ\| `reg_offsets` | frame-argmax agreement | windows with identical boundaries | result (tol 1e-4, 100 %) |
+| Device | max \|Δ\| `cls_logits` | max \|Δ\| `reg_offsets` | frame-argmax agreement | windows with identical boundaries | result (tol cls 1e-4, reg 5e-4, 100 %) |
 |---|---:|---:|---:|---:|---|
 | `CPU` | 1.6e-5 | 6.7e-5 | 100 % (32000/32000) | 64/64 | OK |
 | `GPU` | 1.5e-5 | 6.3e-5 | 100 % (32000/32000) | 64/64 | OK |
