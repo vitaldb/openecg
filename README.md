@@ -15,8 +15,8 @@ OpenECG ships:
   (see [Performance](#performance)).
 - A **TFLite int8 deploy artifact** (~1.5 MB) bundled inside the wheel
   so `Inference()` works with no extra downloads — usable on Android,
-  iOS, Raspberry Pi, AED-class embedded targets. Inference uses only
-  `tflite-runtime` (~5 MB) + numpy; no PyTorch, no TensorFlow.
+  iOS, Raspberry Pi, AED-class embedded targets. Inference uses NumPy
+  and a TFLite interpreter without requiring PyTorch or TensorFlow.
 - A **layered ECG codec** (`openecg.encode`, `openecg.encode_stream`)
   that emits sample-resolution frame / beat / rhythm label channels.
 - **Loaders** for LUDB, QTDB, ISP, BUT PDB, PTB-XL and the
@@ -40,7 +40,7 @@ pip install "openecg[loaders,stage2]"
 ```
 
 PyTorch is **only** required for training and for `[deploy-export]`. The
-inference paths are torch-free: TFLite (`tflite-runtime`) for the boundary
+inference paths are torch-free: TFLite for the boundary
 detector, and the compiled Rust core (`openecg._core`, int8 codec_v7) for the
 layered codec and `openecg.report()`. Without the compiled core, the codec falls
 back to the PyTorch checkpoint.
@@ -273,8 +273,9 @@ for the full backend comparison.
 `pyproject.toml` declares optional dependency groups so each install is
 minimal:
 
-- `[deploy]` — `tflite-runtime` + `numpy`; what end users install. Pulls
-  the bundled `.tflite` model from the wheel; no PyTorch needed.
+- `[deploy]` — NumPy and a runtime for the bundled `.tflite` model.
+  On Windows, `[deploy]` and `[all]` install `ai-edge-litert` because
+  `tflite-runtime` has no Windows wheels. Other platforms keep `tflite-runtime`.
 - `[loaders]` — `wfdb` + `scipy` for LUDB / ISP / QTDB / BUT PDB / PTB-XL.
 - `[stage2]` — torch + transformers for the training-time backbones.
 - `[delineate]` — NeuroKit2 + scipy for the baseline comparison.
