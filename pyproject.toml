@@ -67,9 +67,14 @@ stage2 = [
 delineate = ["neurokit2>=0.2.7", "scipy>=1.11"]
 
 # Inference runtime for deploy — TFLite for the boundary detector
-# (`openecg.deploy.Inference`, ~5 MB wheel). The layered codec runs without
+# (`openecg.deploy.Inference`). The layered codec runs without
 # PyTorch on the Rust core (`openecg._core`, `openecg.deploy.RustCodec`).
-deploy = ["tflite-runtime>=2.14", "numpy>=1.26"]
+# PyPI has no Windows wheels for tflite-runtime. Inference supports LiteRT.
+deploy = [
+    "tflite-runtime>=2.14; sys_platform != 'win32'",
+    "ai-edge-litert>=2.3.0; sys_platform == 'win32'",
+    "numpy>=1.26",
+]
 
 # Agent-facing structured report (`openecg.report`): the codec runs on the
 # Rust core, so numpy is all it needs.
@@ -89,7 +94,8 @@ all = [
     "transformers>=4.40",
     "huggingface-hub>=0.20",
     "neurokit2>=0.2.7",
-    "tflite-runtime>=2.14",
+    "tflite-runtime>=2.14; sys_platform != 'win32'",
+    "ai-edge-litert>=2.3.0; sys_platform == 'win32'",
 ]
 
 [project.urls]
